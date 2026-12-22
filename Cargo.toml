@@ -1,0 +1,36 @@
+[package]
+name = "leoview"
+version = "0.1.0"
+edition = "2024"
+description = "Fast no-UI image viewer with instant crop and filters"
+
+[dependencies]
+fast_image_resize = { version = "6.2.0", features = ["rayon"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "pnm", "hdr", "dds"] }
+kamadak-exif = "0.6.2"
+moxcms = "0.9.3"
+rayon = "1.12.0"
+windows-core = "0.101.0" # already part of `windows`; its macro wants it by name
+zune-core = "0.5"
+zune-jpeg = "0.5.17"
+
+[dependencies.windows]
+version = "0.101.0"
+features = [
+  "Win32_Foundation", "Win32_Security", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Graphics_Imaging",
+  "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Media_MediaFoundation", "Win32_System_Power",
+  "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant",
+  "Win32_System_LibraryLoader", "Win32_System_DataExchange", "Win32_System_Memory",
+  "Win32_System_Ole", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_SystemInformation",
+  "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem",
+  "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs",
+]
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+panic = "unwind" # a broken file may panic a decoder: the worker catches it
+strip = true

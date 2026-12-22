@@ -1,0 +1,602 @@
+//! Everything we ask Windows for: extra codecs, thumbnails, clipboard, dialogs, recycle bin, file types.
+use crate::img::{self, Img, Loaded};
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::DataExchange::*;
+use windows::Win32::System::Memory::*;
+use windows::Win32::System::Ole::*;
+use windows::Win32::System::Registry::*;
+use windows::Win32::UI::Controls::Dialogs::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{Interface, PCWSTR, PWSTR, w};
+
+pub const EXTS: &[&str] = &[
+    "jpg", "jpeg", "jpe", "jfif", "png", "apng", "gif", "webp", "bmp", "dib", "ico", "tif", "tiff", "tga", "qoi", "pnm", "ppm", "pgm",
+    "pbm", "hdr", "dds", "heic", "heif", "avif", "jxr", "wdp", "hdp", "dng", "cr2", "cr3", "nef", "nrw", "arw", "orf", "rw2", "raf",
+    "pef", "srw",
+];
+
+/// Shown as a still in the folder until played. No "ts": in most folders that is source code.
+const VIDEOS: &[&str] = &["mp4", "mkv", "webm", "mov", "avi", "m4v", "wmv", "flv", "mpg", "mpeg", "m2ts", "3gp", "ogv"];
+
+pub fn is_video(p: &Path) -> bool {
+    VIDEOS.contains(&ext_of(p).as_str())
+}
+
+pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain([0]).collect()
+}
+
+pub fn ext_of(p: &Path) -> String {
+    p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
+}
+
+pub fn is_image(p: &Path) -> bool {
+    EXTS.contains(&ext_of(p).as_str())
+}
+
+pub fn natural_cmp(a: &Path, b: &Path) -> std::cmp::Ordering {
+    let (a, b) = (wide(a.file_name().unwrap_or_default()), wide(b.file_name().unwrap_or_default()));
+    unsafe { StrCmpLogicalW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr())) }.cmp(&0)
+}
+
+// ---------------------------------------------------------------- background loading
+
+/// Worker threads that keep exactly the wanted files loaded, most wanted first.
+/// Whatever is no longer wanted is dropped, so memory is bounded by the length of the list.
+pub struct Pool<T> {
+    inner: Arc<Inner<T>>,
+}
+
+struct Inner<T> {
+    state: Mutex<PoolState<T>>,
+    wake: Condvar,
+    /// Window to notify, 0 until it exists.
+    hwnd: AtomicIsize,
+}
+
+struct PoolState<T> {
+    want: Vec<PathBuf>,
+    done: HashMap<PathBuf, Arc<T>>,
+    busy: HashSet<PathBuf>,
+}
+
+impl<T: Send + Sync + 'static> Pool<T> {
+    pub fn new(threads: usize, msg: u32, load: fn(&Path) -> T) -> Pool<T> {
+        let state = PoolState { want: vec![], done: HashMap::new(), busy: HashSet::new() };
+        let inner = Arc::new(Inner { state: Mutex::new(state), wake: Condvar::new(), hwnd: AtomicIsize::new(0) });
+        for _ in 0..threads {
+            let i = inner.clone();
+            std::thread::spawn(move || {
+                let mut s = i.state.lock().unwrap();
+                loop {
+                    let next = s.want.iter().find(|p| !s.done.contains_key(*p) && !s.busy.contains(*p)).cloned();
+                    let Some(p) = next else {
+                        s = i.wake.wait(s).unwrap();
+                        continue;
+                    };
+                    s.busy.insert(p.clone());
+                    drop(s);
+                    let r = Arc::new(load(&p));
+                    s = i.state.lock().unwrap();
+                    s.busy.remove(&p);
+                    if s.want.contains(&p) {
+                        s.done.insert(p, r);
+                        i.wake.notify_all();
+                        post(&i.hwnd, msg);
+                    }
+                }
+            });
+        }
+        Pool { inner }
+    }
+
+    pub fn attach(&self, hwnd: HWND) {
+        self.inner.hwnd.store(hwnd.0 as isize, Ordering::Release);
+    }
+
+    pub fn want(&self, list: Vec<PathBuf>) {
+        let mut s = self.inner.state.lock().unwrap();
+        if s.want == list {
+            return;
+        }
+        s.done.retain(|p, _| list.contains(p));
+        s.want = list;
+        self.inner.wake.notify_all();
+    }
+
+    pub fn get(&self, p: &Path) -> Option<Arc<T>> {
+        self.inner.state.lock().unwrap().done.get(p).cloned()
+    }
+
+    pub fn wait(&self, p: &Path, max: Duration) -> Option<Arc<T>> {
+        let end = Instant::now() + max;
+        let mut s = self.inner.state.lock().unwrap();
+        loop {
+            if let Some(v) = s.done.get(p) {
+                return Some(v.clone());
+            }
+            let left = end.checked_duration_since(Instant::now())?;
+            s = self.inner.wake.wait_timeout(s, left).unwrap().0;
+        }
+    }
+
+    /// Drop a stale result; it loads again if still wanted.
+    pub fn forget(&self, p: &Path) {
+        self.inner.state.lock().unwrap().done.remove(p);
+        self.inner.wake.notify_all();
+    }
+}
+
+pub fn post(hwnd: &AtomicIsize, msg: u32) {
+    let h = hwnd.load(Ordering::Acquire);
+    if h != 0 {
+        let _ = unsafe { PostMessageW(Some(HWND(h as *mut c_void)), msg, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+pub struct Photo {
+    pub result: Result<Loaded, String>,
+    /// Taken before reading, so a file changed since then is noticed.
+    pub modified: Option<std::time::SystemTime>,
+}
+
+pub fn modified(p: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(p).ok()?.modified().ok()
+}
+
+pub fn load_photo(p: &Path) -> Photo {
+    let modified = modified(p);
+    let load = || if is_video(p) { Ok(still(p)) } else { img::decode(p) };
+    let result = std::panic::catch_unwind(load).unwrap_or_else(|_| Err("The file looks damaged or cut off".into()));
+    Photo { result, modified }
+}
+
+/// The frame Explorer shows for a video, or a dark one when Windows cannot read the format.
+fn still(p: &Path) -> Loaded {
+    let dark = || Img { w: 1280, h: 720, px: [24, 25, 28, 255].repeat(1280 * 720), alpha: false };
+    let img = shell_image(p, 1280, SIIGBF_THUMBNAILONLY).unwrap_or_else(dark);
+    Loaded { img: Arc::new(img), exif: None, bytes: std::fs::metadata(p).map_or(0, |m| m.len()), animated: false }
+}
+
+// ---------------------------------------------------------------- codecs and thumbnails
+
+pub fn wic_decode(data: &[u8]) -> Result<Loaded, String> {
+    wic(data).map_err(|e| e.message())
+}
+
+fn wic(data: &[u8]) -> windows::core::Result<Loaded> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED); // already initialised on this thread is fine
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let s = f.CreateStream()?;
+        s.InitializeFromMemory(data)?;
+        let frame = f.CreateDecoderFromStream(&s, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
+        let code = frame.GetMetadataQueryReader().and_then(|q| {
+            let mut v = PROPVARIANT::default();
+            q.GetMetadataByName(w!("System.Photo.Orientation"), &mut v)?;
+            u16::try_from(&v)
+        });
+        let conv = f.CreateFormatConverter()?;
+        conv.Initialize(&frame, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        let (mut w, mut h) = (0u32, 0u32);
+        conv.GetSize(&mut w, &mut h)?;
+        let len = w as u64 * h as u64 * 4;
+        if len == 0 || len > 4 << 30 {
+            return Err(E_OUTOFMEMORY.into());
+        }
+        let mut px = vec![0u8; len as usize];
+        // WIC takes the buffer size as u32, so copy in bands.
+        let band = (1 << 28) / (w as usize * 4);
+        for (i, rows) in px.chunks_mut(w as usize * 4 * band.max(1)).enumerate() {
+            let y = (i * band.max(1)) as i32;
+            let r = WICRect { X: 0, Y: y, Width: w as i32, Height: (rows.len() / (w as usize * 4)) as i32 };
+            conv.CopyPixels(&r, w * 4, rows)?;
+        }
+        let icc = (|| {
+            let c = f.CreateColorContext()?;
+            let mut n = 0u32;
+            frame.GetColorContexts(&mut [Some(c.clone())], &mut n)?;
+            let mut buf = vec![0u8; 1 << 20];
+            c.GetProfileBytes(&mut buf, &mut n)?;
+            buf.truncate(n as usize);
+            windows::core::Result::Ok(buf)
+        })();
+        let img = img::finish(Img::new(w, h, px), icc.ok().filter(|b| !b.is_empty()), code.unwrap_or(1) as u8);
+        Ok(Loaded { img: Arc::new(img), exif: None, bytes: data.len() as u64, animated: false })
+    }
+}
+
+/// Explorer's own cached thumbnail, cut to fill `TW` x `TH`.
+pub const TW: u32 = 160;
+pub const TH: u32 = 110;
+
+pub fn thumbnail(p: &Path) -> Option<Img> {
+    // Without a thumbnail Explorer hands out a file icon: fine for a video, but a picture we can read ourselves.
+    let own = || if is_video(p) { None } else { std::panic::catch_unwind(|| img::decode(p).ok()).ok()?.map(|l| Img::clone(&l.img)) };
+    let src = shell_image(p, 256, SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY).or_else(own).or_else(|| shell_image(p, 256, SIIGBF_BIGGERSIZEOK))?;
+    let (w, h) = (src.w, src.h);
+    let k = (w as f64 / TW as f64).min(h as f64 / TH as f64);
+    let (cw, ch) = (TW as f64 * k, TH as f64 * k);
+    let crop = ((w as f64 - cw) / 2., (h as f64 - ch) / 2., cw, ch);
+    Some(img::scale(&mut Default::default(), &src, crop, TW, TH, fast_image_resize::FilterType::CatmullRom))
+}
+
+fn shell_image(p: &Path, side: i32, how: SIIGBF) -> Option<Img> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let name = wide(p);
+        let item: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None::<&IBindCtx>).ok()?;
+        let bmp = item.GetImage(SIZE { cx: side, cy: side }, how).ok()?;
+        let mut b = BITMAP::default();
+        GetObjectW(bmp.into(), size_of::<BITMAP>() as i32, Some(&mut b as *mut _ as *mut c_void));
+        let (w, h) = (b.bmWidth.max(1), b.bmHeight.abs().max(1));
+        let mut info = BITMAPINFO { bmiHeader: dib_header(w, -h), ..Default::default() };
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        let dc = GetDC(None);
+        let rows = GetDIBits(dc, bmp, 0, h as u32, Some(px.as_mut_ptr() as *mut c_void), &mut info, DIB_RGB_COLORS);
+        ReleaseDC(None, dc);
+        let _ = DeleteObject(bmp.into());
+        if rows == 0 {
+            return None;
+        }
+        px.chunks_exact_mut(4).for_each(|p| (p[0], p[2], p[3]) = (p[2], p[0], 255));
+        Some(Img { w: w as u32, h: h as u32, px, alpha: false })
+    }
+}
+
+/// Negative height = top row first.
+pub fn dib_header(w: i32, h: i32) -> BITMAPINFOHEADER {
+    BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w,
+        biHeight: h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        ..Default::default()
+    }
+}
+
+// ---------------------------------------------------------------- clipboard
+
+struct Clip;
+impl Clip {
+    fn open(hwnd: HWND) -> Option<Clip> {
+        // Another program may hold the clipboard for a moment.
+        for _ in 0..10 {
+            if unsafe { OpenClipboard(Some(hwnd)) }.is_ok() {
+                return Some(Clip);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+    fn set(&self, format: u32, data: &[u8]) -> bool {
+        unsafe {
+            let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return false };
+            let p = GlobalLock(g) as *mut u8;
+            if p.is_null() {
+                let _ = GlobalFree(Some(g));
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+            let _ = GlobalUnlock(g);
+            if SetClipboardData(format, Some(HANDLE(g.0))).is_err() {
+                let _ = GlobalFree(Some(g)); // still ours when the call fails
+                return false;
+            }
+            true
+        }
+    }
+    fn get(&self, format: u32) -> Option<Vec<u8>> {
+        unsafe {
+            let g = HGLOBAL(GetClipboardData(format).ok()?.0);
+            let p = GlobalLock(g) as *const u8;
+            if p.is_null() {
+                return None;
+            }
+            let v = std::slice::from_raw_parts(p, GlobalSize(g)).to_vec();
+            let _ = GlobalUnlock(g);
+            Some(v)
+        }
+    }
+}
+impl Drop for Clip {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+fn png_format() -> u32 {
+    unsafe { RegisterClipboardFormatW(w!("PNG")) }
+}
+
+/// `file` = the untouched original: offered as a file too, so pasting into a chat or folder gives the real thing.
+pub fn copy_image(hwnd: HWND, img: &Img, file: Option<&Path>) -> bool {
+    let head = dib_header(img.w as i32, img.h as i32);
+    let mut dib = Vec::with_capacity(40 + img.px.len());
+    dib.extend_from_slice(unsafe { std::slice::from_raw_parts(&head as *const _ as *const u8, 40) });
+    for row in img.px.chunks_exact(img.w as usize * 4).rev() {
+        dib.extend(row.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]));
+    }
+    let png = img.alpha.then(|| img::encode(img, "png", None).ok()).flatten();
+    let Some(c) = Clip::open(hwnd) else { return false };
+    let _ = unsafe { EmptyClipboard() };
+    if let Some(p) = png {
+        c.set(png_format(), &p);
+    }
+    if let Some(f) = file {
+        let head = DROPFILES { pFiles: size_of::<DROPFILES>() as u32, fWide: true.into(), ..Default::default() };
+        let mut d = unsafe { std::slice::from_raw_parts(&head as *const _ as *const u8, size_of::<DROPFILES>()) }.to_vec();
+        d.extend(wide(f).into_iter().chain([0]).flat_map(u16::to_le_bytes));
+        c.set(CF_HDROP.0 as u32, &d);
+    }
+    c.set(CF_DIB.0 as u32, &dib)
+}
+
+pub fn copy_text(hwnd: HWND, s: &str) -> bool {
+    let Some(c) = Clip::open(hwnd) else { return false };
+    let _ = unsafe { EmptyClipboard() };
+    c.set(CF_UNICODETEXT.0 as u32, &wide(s).into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>())
+}
+
+pub enum Pasted {
+    File(PathBuf),
+    Image(Img),
+}
+
+pub fn paste(hwnd: HWND) -> Option<Pasted> {
+    let c = Clip::open(hwnd)?;
+    if let Ok(h) = unsafe { GetClipboardData(CF_HDROP.0 as u32) } {
+        if let Some(p) = dropped(HDROP(h.0)).into_iter().find(|p| is_image(p)) {
+            return Some(Pasted::File(p));
+        }
+    }
+    let take = |l: Loaded| Pasted::Image(Arc::try_unwrap(l.img).unwrap_or_else(|a| (*a).clone()));
+    if let Some(l) = c.get(png_format()).and_then(|b| img::decode_bytes(&b, None).ok()) {
+        return Some(take(l));
+    }
+    let dib = c.get(CF_DIB.0 as u32)?;
+    img::decode_bytes(&dib_to_bmp(&dib)?, None).ok().map(take)
+}
+
+/// A clipboard DIB is a .bmp without its 14-byte file header.
+fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
+    let u = |i: usize| Some(u32::from_le_bytes(dib.get(i..i + 4)?.try_into().ok()?));
+    let (size, bits, comp, used) = (u(0)?, u(12)? >> 16, u(16)?, u(32)?);
+    let masks = if size == 40 && comp == 3 { 12 } else { 0 };
+    let colors = if used == 0 && bits <= 8 { 1u32 << bits } else { used.min(256) };
+    let mut b = b"BM".to_vec();
+    b.extend((14 + dib.len() as u32).to_le_bytes());
+    b.extend([0; 4]);
+    b.extend((14 + size + masks + colors * 4).to_le_bytes());
+    b.extend_from_slice(dib);
+    Some(b)
+}
+
+pub fn dropped(h: HDROP) -> Vec<PathBuf> {
+    unsafe {
+        (0..DragQueryFileW(h, u32::MAX, None))
+            .map(|i| {
+                let mut b = vec![0u16; DragQueryFileW(h, i, None) as usize + 1];
+                let n = DragQueryFileW(h, i, Some(&mut b)) as usize;
+                PathBuf::from(std::ffi::OsString::from_wide(&b[..n]))
+            })
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------- dialogs, bin, explorer
+
+pub fn open_dialog(hwnd: HWND) -> Option<PathBuf> {
+    let pat: Vec<String> = EXTS.iter().chain(VIDEOS).map(|e| format!("*.{e}")).collect();
+    let filter = wide(format!("Pictures and videos\0{}\0All files\0*.*\0", pat.join(";")));
+    dialog(hwnd, &filter, None, false)
+}
+
+pub fn save_dialog(hwnd: HWND, suggest: &Path) -> Option<PathBuf> {
+    let filter = wide("JPEG\0*.jpg;*.jpeg\0PNG\0*.png\0WebP (lossless)\0*.webp\0BMP\0*.bmp\0TIFF\0*.tif;*.tiff\0");
+    dialog(hwnd, &filter, Some(suggest), true)
+}
+
+pub fn settings_dialog(hwnd: HWND, save: bool) -> Option<PathBuf> {
+    let suggest = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Documents").join("LeoView settings.txt");
+    dialog(hwnd, &wide("LeoView settings\0*.txt\0"), save.then_some(&*suggest), save)
+}
+
+fn dialog(hwnd: HWND, filter: &[u16], suggest: Option<&Path>, save: bool) -> Option<PathBuf> {
+    const KINDS: [&str; 5] = ["jpg", "png", "webp", "bmp", "tif"];
+    let mut buf = vec![0u16; 32768];
+    let mut dir = vec![0u16];
+    let mut index = 1;
+    if let Some(s) = suggest {
+        let name = wide(s.file_name()?);
+        buf[..name.len()].copy_from_slice(&name);
+        dir = wide(s.parent()?);
+        index = KINDS.iter().position(|k| *k == ext_of(s)).map_or(1, |i| i as u32 + 1);
+    }
+    let mut o = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        nFilterIndex: index,
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrInitialDir: PCWSTR(dir.as_ptr()),
+        Flags: OFN_NOCHANGEDIR | OFN_EXPLORER | if save { OFN_OVERWRITEPROMPT } else { OFN_FILEMUSTEXIST },
+        lpstrDefExt: if save { w!("jpg") } else { PCWSTR::null() }, // Windows swaps in the chosen filter's type
+        ..Default::default()
+    };
+    let ok = unsafe { if save { GetSaveFileNameW(&mut o) } else { GetOpenFileNameW(&mut o) } }.as_bool();
+    let n = buf.iter().position(|&c| c == 0)?;
+    ok.then(|| PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])))
+}
+
+/// To the Recycle Bin. Where a drive has none, Windows itself asks before deleting for good.
+pub fn recycle(hwnd: HWND, p: &Path) -> bool {
+    let from: Vec<u16> = wide(p).into_iter().chain([0]).collect();
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd,
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_SILENT).0 as u16,
+        ..Default::default()
+    };
+    unsafe { SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool() && !p.exists() }
+}
+
+pub fn show_in_explorer(p: &Path) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", p.display())).spawn();
+}
+
+/// For videos Windows itself cannot decode: whatever program the user has for them.
+pub fn open_elsewhere(p: &Path) {
+    use std::os::windows::process::CommandExt;
+    // Always quoted: Explorer splits at commas. A file name cannot hold a quote.
+    let _ = std::process::Command::new("explorer.exe").raw_arg(format!("\"{}\"", p.display())).spawn();
+}
+
+// ---------------------------------------------------------------- the folder's order in Explorer
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Column {
+    Name,
+    Modified,
+    Created,
+    Size,
+    Type,
+}
+
+/// How the open Explorer window on this folder is sorted; true = descending.
+pub fn explorer_order(dir: &Path) -> Option<(Column, bool)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dir = dir.to_path_buf();
+    std::thread::spawn(move || tx.send(ask_explorer(&dir)));
+    rx.recv_timeout(Duration::from_millis(700)).ok()? // a stuck Explorer must not hold up the folder
+}
+
+fn ask_explorer(dir: &Path) -> Option<(Column, bool)> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let all: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok()?;
+        (0..all.Count().ok()?).find_map(|i| {
+            let tab: IServiceProvider = all.Item(&i.into()).ok()?.cast().ok()?;
+            let view: IFolderView2 = tab.QueryService::<IShellBrowser>(&SID_STopLevelBrowser).ok()?.QueryActiveShellView().ok()?.cast().ok()?;
+            let id = view.GetFolder::<IPersistFolder2>().ok()?.GetCurFolder().ok()?;
+            let mut buf = [0u16; 1024];
+            let real = SHGetPathFromIDListEx(id, &mut buf, GPFIDL_DEFAULT).as_bool();
+            CoTaskMemFree(Some(id as *const c_void));
+            let shown = String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0)?]);
+            if !real || shown.to_lowercase() != dir.to_string_lossy().to_lowercase() {
+                return None;
+            }
+            let mut first = [SORTCOLUMN::default()];
+            view.GetSortColumns(&mut first).ok()?;
+            let by = match (first[0].propkey.fmtid.data1, first[0].propkey.pid) {
+                (0xB725F130, 14) | (0xF7DB74B4, 100) => Column::Modified, // "Date modified", "Date"
+                (0xB725F130, 15) => Column::Created,
+                (0xB725F130, 12) => Column::Size,
+                (0xB725F130, 4) => Column::Type,
+                _ => Column::Name,
+            };
+            Some((by, first[0].direction == SORT_DESCENDING))
+        })
+    }
+}
+
+// ---------------------------------------------------------------- file types
+
+const APP: &str = r"Software\LeoView";
+const PROG: &str = r"Software\Classes\LeoView.Image";
+
+/// Adds LeoView to "Open with" and to Windows' Default apps page, for this user only.
+/// Windows does not let a program make itself the default: the user picks it there.
+pub fn register() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let exe = exe.display().to_string();
+    let set = |key: &str, name: &str, val: &str| unsafe {
+        let (k, n, v) = (wide(key), wide(name), wide(val));
+        let data = Some(v.as_ptr() as *const c_void);
+        RegSetKeyValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), PCWSTR(n.as_ptr()), REG_SZ.0, data, v.len() as u32 * 2).is_ok()
+    };
+    let cap = format!(r"{APP}\Capabilities");
+    let mut ok = set(PROG, "", "Image")
+        && set(&format!(r"{PROG}\DefaultIcon"), "", &format!("\"{exe}\",0"))
+        && set(&format!(r"{PROG}\shell\open\command"), "", &format!("\"{exe}\" \"%1\""))
+        && set(&cap, "ApplicationName", "LeoView")
+        && set(&cap, "ApplicationDescription", "Fast image viewer with instant crop and filters")
+        && set(r"Software\RegisteredApplications", "LeoView", &cap);
+    for e in EXTS {
+        ok &= set(&format!(r"{cap}\FileAssociations"), &format!(".{e}"), "LeoView.Image");
+        ok &= set(&format!(r"Software\Classes\.{e}\OpenWithProgids"), "LeoView.Image", "");
+    }
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    ok
+}
+
+/// Removes exactly what `register` wrote.
+pub fn unregister() {
+    unsafe {
+        for k in [APP, PROG] {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(wide(k).as_ptr()));
+        }
+        let del = |k: &str, n: &str| {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(wide(k).as_ptr()), PCWSTR(wide(n).as_ptr()));
+        };
+        del(r"Software\RegisteredApplications", "LeoView");
+        for e in EXTS {
+            del(&format!(r"Software\Classes\.{e}\OpenWithProgids"), "LeoView.Image");
+        }
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_bitmap_becomes_a_readable_bmp() {
+        let head = dib_header(2, 1);
+        let mut dib = unsafe { std::slice::from_raw_parts(&head as *const _ as *const u8, 40) }.to_vec();
+        dib.extend([10, 20, 30, 0, 40, 50, 60, 0]); // BGR0, as most programs write it
+        let l = img::decode_bytes(&dib_to_bmp(&dib).unwrap(), None).unwrap();
+        assert_eq!((l.img.w, l.img.h), (2, 1));
+        assert_eq!(&l.img.px[..], &[30, 20, 10, 255, 60, 50, 40, 255]);
+        assert!(dib_to_bmp(&[1, 2, 3]).is_none());
+    }
+
+    #[test]
+    fn pool_loads_wanted_and_forgets_the_rest() {
+        let pool = Pool::new(2, 0, |p: &Path| p.display().to_string().len());
+        let (a, b) = (PathBuf::from("a"), PathBuf::from("bb"));
+        pool.want(vec![a.clone(), b.clone()]);
+        assert_eq!(pool.wait(&b, Duration::from_secs(5)).as_deref(), Some(&2));
+        assert_eq!(pool.wait(&a, Duration::from_secs(5)).as_deref(), Some(&1));
+        pool.want(vec![b.clone()]);
+        assert!(pool.get(&a).is_none() && pool.get(&b).is_some());
+        assert!(pool.wait(&a, Duration::from_millis(20)).is_none());
+    }
+
+    #[test]
+    fn windows_codec_agrees_with_ours() {
+        let px: Vec<u8> = (0..32 * 8).flat_map(|i| [i as u8, 90, 200, 255]).collect();
+        let png = img::encode(&Img::new(32, 8, px.clone()), "png", None).unwrap();
+        let l = wic_decode(&png).unwrap();
+        assert_eq!((l.img.w, l.img.h), (32, 8));
+        assert!(l.img.px.iter().zip(&px).all(|(a, b)| a.abs_diff(*b) <= 1));
+    }
+}
