@@ -10,12 +10,16 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -482,22 +486,44 @@ pub fn delete(hwnd: HWND, p: &Path, forever: bool, ask: bool) -> bool {
 
 /// Takes the newest copy of `p` out of the Recycle Bin again. False: not there, or its place is taken.
 /// The bin keeps a pair per file: $R... is the file itself, $I... says where it came from.
+/// Only this user's own part of the bin counts: other accounts could leave a false note in theirs.
 pub fn restore(p: &Path) -> bool {
     let list = |d: PathBuf| std::fs::read_dir(d).into_iter().flatten().flatten();
     let Some(root) = p.ancestors().last().filter(|_| !p.exists()) else { return false };
-    let mut notes: Vec<_> = list(root.join("$Recycle.Bin"))
-        .flat_map(|user| list(user.path()))
-        .filter(|e| e.file_name().to_string_lossy().starts_with("$I"))
+    let Some(user) = user_id() else { return false };
+    let mut notes: Vec<_> = list(root.join("$Recycle.Bin").join(user))
+        .filter(|e| e.file_name().to_string_lossy().starts_with("$I") && e.file_type().is_ok_and(|t| t.is_file()))
         .map(|e| (e.metadata().and_then(|m| m.modified()).ok(), e.path()))
         .collect();
     notes.sort_by(|a, b| b.cmp(a));
     let Some(note) = notes.into_iter().map(|n| n.1).find(|n| std::fs::read(n).is_ok_and(|d| came_from(&d).is_some_and(|f| f == p))) else { return false };
     let file = note.with_file_name(note.file_name().unwrap().to_string_lossy().replacen("$I", "$R", 1));
-    let back = std::fs::rename(file, p).is_ok();
+    if !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let (from, to) = (wide(&file), wide(p));
+    // Not std's rename: that one replaces a file that turned up in the meantime.
+    let back = unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVE_FILE_FLAGS(0)) }.is_ok();
     if back {
         let _ = std::fs::remove_file(note);
     }
     back
+}
+
+/// This account's SID as text, the name of its folder in every Recycle Bin.
+fn user_id() -> Option<String> {
+    unsafe {
+        let (mut token, mut buf, mut n) = (HANDLE::default(), [0u64; 32], 0); // u64: TOKEN_USER wants the alignment
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let got = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), size_of_val(&buf) as u32, &mut n);
+        let _ = CloseHandle(token);
+        got.ok()?;
+        let mut text = PWSTR::null();
+        ConvertSidToStringSidW((*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut text).ok()?;
+        let id = text.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        id
+    }
 }
 
 /// The path in a $I note: version, size and time (8 bytes each), then the path in UTF-16; since version 2 its length comes first.
@@ -688,6 +714,7 @@ mod tests {
         let old = [1u64.to_le_bytes().as_slice(), &[0; 16], &text(p), &[0; 200]].concat();
         assert_eq!((came_from(&new), came_from(&old)), (Some(p.into()), Some(p.into())));
         assert_eq!((came_from(&[]), came_from(&[2, 0, 0])), (None, None));
+        assert!(user_id().unwrap().starts_with("S-1-"));
         let d = date(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000)).unwrap();
         assert!(d.contains("23") && !d.contains('\u{200e}'), "{d}");
     }
