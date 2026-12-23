@@ -1,0 +1,41 @@
+# tag colour kind extensions. One file type per line: its icon and tag in Explorer, its tag in the ribbon.
+# Line order gives the icon numbers in the exe: add new ones at the end.
+JPG  E8912D picture jpg jpeg jpe jfif
+PNG  2F80ED picture png
+APNG 1FA3C9 picture apng
+GIF  C13FC4 picture gif
+WEBP 1E9E6A picture webp
+BMP  6B7A90 picture bmp dib
+ICO  8A6D3B picture ico
+TIF  7A5AF0 picture tif tiff
+TGA  A0522D picture tga
+QOI  C2447A picture qoi
+PNM  5D7F3A picture pnm ppm pgm pbm
+HDR  D4A017 picture hdr
+DDS  47708F picture dds
+HEIC D6336C picture heic heif
+AVIF E0562B picture avif
+JXR  3E8E8A picture jxr wdp hdp
+DNG  4B5563 picture dng
+CR2  B3261E picture cr2
+CR3  B3261E picture cr3
+NEF  B08900 picture nef
+NRW  B08900 picture nrw
+ARW  B4531A picture arw
+ORF  33619C picture orf
+RW2  2B6CB0 picture rw2
+RAF  2E7D4F picture raf
+PEF  8E3B6F picture pef
+SRW  2C5AA0 picture srw
+MP4  E5383B video mp4
+MKV  7C3AED video mkv
+WEBM 0E9F8E video webm
+MOV  3B82C4 video mov
+AVI  D9771A video avi
+M4V  E05577 video m4v
+WMV  2563EB video wmv
+FLV  A61E2B video flv
+MPG  4D7C2A video mpg mpeg
+M2TS 5B5BD6 video m2ts
+3GP  9A6B14 video 3gp
+OGV  5F6F52 video ogv

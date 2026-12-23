@@ -30,6 +30,21 @@ pub const EXTS: &[&str] = &[
 /// Shown as a still in the folder until played. No "ts": in most folders that is source code.
 const VIDEOS: &[&str] = &["mp4", "mkv", "webm", "mov", "avi", "m4v", "wmv", "flv", "mpg", "mpeg", "m2ts", "3gp", "ogv"];
 
+/// A line of `types.txt`: what a file type looks like in Explorer and in the ribbon.
+pub struct Kind {
+    pub tag: &'static str,
+    pub color: u32,
+    /// Its file icon in the exe; the tag for thumbnails is the next one.
+    icon: usize,
+}
+
+pub fn kind(ext: &str) -> Option<Kind> {
+    let mut lines = include_str!("../assets/types/types.txt").lines().filter(|l| !l.starts_with('#'));
+    let (i, line) = lines.by_ref().enumerate().find(|(_, l)| l.split_whitespace().skip(3).any(|e| e == ext))?;
+    let mut w = line.split_whitespace();
+    Some(Kind { tag: w.next()?, color: u32::from_str_radix(w.next()?, 16).ok()?, icon: 100 + i * 2 })
+}
+
 pub fn is_video(p: &Path) -> bool {
     VIDEOS.contains(&ext_of(p).as_str())
 }
@@ -223,9 +238,9 @@ pub const TW: u32 = 160;
 pub const TH: u32 = 110;
 
 pub fn thumbnail(p: &Path) -> Option<Img> {
-    // Without a thumbnail Explorer hands out a file icon: fine for a video, but a picture we can read ourselves.
+    // Many formats have no thumbnail in Explorer, but a picture we can read ourselves.
     let own = || if is_video(p) { None } else { std::panic::catch_unwind(|| img::decode(p).ok()).ok()?.map(|l| Img::clone(&l.img)) };
-    let src = shell_image(p, 256, SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY).or_else(own).or_else(|| shell_image(p, 256, SIIGBF_BIGGERSIZEOK))?;
+    let src = shell_image(p, 256, SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY).or_else(own)?;
     let (w, h) = (src.w, src.h);
     let k = (w as f64 / TW as f64).min(h as f64 / TH as f64);
     let (cw, ch) = (TW as f64 * k, TH as f64 * k);
@@ -444,14 +459,22 @@ fn dialog(hwnd: HWND, filter: &[u16], suggest: Option<&Path>, save: bool) -> Opt
     ok.then(|| PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])))
 }
 
-/// To the Recycle Bin. Where a drive has none, Windows itself asks before deleting for good.
-pub fn recycle(hwnd: HWND, p: &Path) -> bool {
+/// To the Recycle Bin (where a drive has none, Windows itself asks before deleting for good), or `forever`.
+/// `ask` first, in our own words: only a clear OK deletes.
+pub fn delete(hwnd: HWND, p: &Path, forever: bool, ask: bool) -> bool {
+    if forever && ask {
+        let text = wide(format!("Delete {} for good?\n\nIt will not go to the Recycle Bin.", p.file_name().unwrap_or_default().display()));
+        if unsafe { MessageBoxW(Some(hwnd), PCWSTR(text.as_ptr()), w!("LeoView"), MB_OKCANCEL | MB_ICONWARNING) } != IDOK {
+            return false;
+        }
+    }
+    let bin = if forever { FILEOPERATION_FLAGS(0) } else { FOF_ALLOWUNDO | FOF_WANTNUKEWARNING };
     let from: Vec<u16> = wide(p).into_iter().chain([0]).collect();
     let mut op = SHFILEOPSTRUCTW {
         hwnd,
         wFunc: FO_DELETE,
         pFrom: PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_SILENT).0 as u16,
+        fFlags: (bin | FOF_NOCONFIRMATION | FOF_SILENT).0 as u16,
         ..Default::default()
     };
     unsafe { SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool() && !p.exists() }
@@ -462,11 +485,33 @@ pub fn show_in_explorer(p: &Path) {
     let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", p.display())).spawn();
 }
 
-/// For videos Windows itself cannot decode: whatever program the user has for them.
-pub fn open_elsewhere(p: &Path) {
-    use std::os::windows::process::CommandExt;
-    // Always quoted: Explorer splits at commas. A file name cannot hold a quote.
-    let _ = std::process::Command::new("explorer.exe").raw_arg(format!("\"{}\"", p.display())).spawn();
+/// For videos Windows itself cannot decode: another program that can, by the name Windows shows for it.
+/// Never just "the default program": that may be us, and then each window would open the next one.
+pub fn open_elsewhere(p: &Path) -> Option<String> {
+    let me = std::env::current_exe().ok()?;
+    let own = |exe: &Path| [me.file_name(), Some("leoview.exe".as_ref())].iter().flatten().any(|n| exe.file_name().is_some_and(|e| e.eq_ignore_ascii_case(n)));
+    // These use the same Windows decoders as we do.
+    let same = |exe: &Path| exe.file_name().is_some_and(|e| e.eq_ignore_ascii_case("wmplayer.exe"));
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let ext = wide(format!(".{}", ext_of(p)));
+        let all = SHAssocEnumHandlers(PCWSTR(ext.as_ptr()), ASSOC_FILTER_RECOMMENDED).ok()?;
+        let take = |s: PWSTR| {
+            let t = s.to_string().ok();
+            CoTaskMemFree(Some(s.0 as *const c_void));
+            t
+        };
+        // The default comes first. Store apps have no path here, and decode no more than we do.
+        loop {
+            let mut one = [None];
+            all.Next(&mut one, None).ok()?;
+            let h = one[0].take()?;
+            let Some(exe) = h.GetName().ok().and_then(take).map(PathBuf::from) else { continue };
+            if exe.is_absolute() && !own(&exe) && !same(&exe) && std::process::Command::new(&exe).arg(p).spawn().is_ok() {
+                return Some(h.GetUIName().ok().and_then(take).unwrap_or_else(|| "another player".into()));
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- the folder's order in Explorer
@@ -520,7 +565,19 @@ fn ask_explorer(dir: &Path) -> Option<(Column, bool)> {
 // ---------------------------------------------------------------- file types
 
 const APP: &str = r"Software\LeoView";
+/// One type for every format, as 0.1.0 and 0.1.1 had it. It stays, since people have picked it as their default.
 const PROG: &str = r"Software\Classes\LeoView.Image";
+
+fn thumbnails(ext: &str) -> String {
+    format!(r"Software\Classes\SystemFileAssociations\.{ext}")
+}
+
+/// The tag lies over the thumbnail whichever program opens the file. Only touch it when it is ours or nobody's.
+fn tag_is_foreign(ext: &str) -> bool {
+    let (k, mut b, mut n) = (wide(thumbnails(ext)), [0u16; 600], 1200u32);
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), w!("TypeOverlay"), RRF_RT_REG_SZ, None, Some(b.as_mut_ptr() as *mut c_void), Some(&mut n)) };
+    r.is_ok() && !String::from_utf16_lossy(&b).to_lowercase().contains("leoview")
+}
 
 /// Adds LeoView to "Open with" and to Windows' Default apps page, for this user only.
 /// Windows does not let a program make itself the default: the user picks it there.
@@ -533,18 +590,31 @@ pub fn register() -> bool {
         RegSetKeyValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), PCWSTR(n.as_ptr()), REG_SZ.0, data, v.len() as u32 * 2).is_ok()
     };
     let cap = format!(r"{APP}\Capabilities");
+    let open = format!("\"{exe}\" \"%1\"");
     let mut ok = set(PROG, "", "Image")
         && set(&format!(r"{PROG}\DefaultIcon"), "", &format!("\"{exe}\",0"))
-        && set(&format!(r"{PROG}\shell\open\command"), "", &format!("\"{exe}\" \"%1\""))
+        && set(&format!(r"{PROG}\shell\open\command"), "", &open)
         && set(&cap, "ApplicationName", "LeoView")
-        && set(&cap, "ApplicationDescription", "Fast image viewer with instant crop and filters")
+        && set(&cap, "ApplicationDescription", "Fast image and video viewer with instant crop and filters")
         && set(r"Software\RegisteredApplications", "LeoView", &cap);
-    for e in EXTS {
-        ok &= set(&format!(r"{cap}\FileAssociations"), &format!(".{e}"), "LeoView.Image");
-        ok &= set(&format!(r"Software\Classes\.{e}\OpenWithProgids"), "LeoView.Image", "");
+    for e in EXTS.iter().chain(VIDEOS) {
+        let Some(k) = kind(e) else { continue };
+        let (id, what) = (format!("LeoView.{e}"), if VIDEOS.contains(e) { "video" } else { "picture" });
+        let prog = format!(r"Software\Classes\{id}");
+        ok &= set(&prog, "", &format!("{} {what}", k.tag))
+            && set(&format!(r"{prog}\DefaultIcon"), "", &format!("\"{exe}\",-{}", k.icon))
+            && set(&format!(r"{prog}\shell\open\command"), "", &open)
+            && set(&format!(r"{cap}\FileAssociations"), &format!(".{e}"), &id)
+            && set(&format!(r"Software\Classes\.{e}\OpenWithProgids"), &id, "")
+            && (tag_is_foreign(e) || set(&thumbnails(e), "TypeOverlay", &format!("{exe},-{}", k.icon + 1)));
+        forget(&format!(r"Software\Classes\.{e}\OpenWithProgids"), "LeoView.Image");
     }
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
     ok
+}
+
+fn forget(key: &str, name: &str) {
+    let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(wide(key).as_ptr()), PCWSTR(wide(name).as_ptr())) };
 }
 
 /// Removes exactly what `register` wrote.
@@ -553,12 +623,16 @@ pub fn unregister() {
         for k in [APP, PROG] {
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(wide(k).as_ptr()));
         }
-        let del = |k: &str, n: &str| {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(wide(k).as_ptr()), PCWSTR(wide(n).as_ptr()));
-        };
-        del(r"Software\RegisteredApplications", "LeoView");
-        for e in EXTS {
-            del(&format!(r"Software\Classes\.{e}\OpenWithProgids"), "LeoView.Image");
+        forget(r"Software\RegisteredApplications", "LeoView");
+        for e in EXTS.iter().chain(VIDEOS) {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(wide(format!(r"Software\Classes\LeoView.{e}")).as_ptr()));
+            for id in ["LeoView.Image", &format!("LeoView.{e}")] {
+                forget(&format!(r"Software\Classes\.{e}\OpenWithProgids"), id);
+            }
+            if !tag_is_foreign(e) {
+                forget(&thumbnails(e), "TypeOverlay");
+                let _ = SHDeleteEmptyKeyW(HKEY_CURRENT_USER, PCWSTR(wide(thumbnails(e)).as_ptr()));
+            }
         }
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
     }
@@ -567,6 +641,44 @@ pub fn unregister() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_format_has_its_own_look() {
+        for e in EXTS.iter().chain(VIDEOS) {
+            assert!(kind(e).is_some_and(|k| k.tag.len() <= 4 && k.color > 0), "{e}");
+        }
+        assert_eq!((kind("jpg").unwrap().icon, kind("png").unwrap().icon), (100, 102));
+        assert!(kind("txt").is_none() && kind("picture").is_none());
+    }
+
+    /// On an empty stand-in for HKEY_CURRENT_USER, so the real one stays as it is.
+    #[test]
+    fn unregister_leaves_nothing_behind() {
+        let mine = wide(r"Software\LeoViewTest");
+        let mut root = HKEY::default();
+        let keys = |root, sub: &str| unsafe {
+            let (mut k, mut n, mut v) = (HKEY::default(), 0, 0);
+            if RegOpenKeyExW(root, PCWSTR(wide(sub).as_ptr()), None, KEY_READ, &mut k).is_err() {
+                return (0, 0);
+            }
+            let _ = RegQueryInfoKeyW(k, None, None, None, Some(&mut n), None, None, Some(&mut v), None, None, None, None);
+            let _ = RegCloseKey(k);
+            (n, v)
+        };
+        unsafe {
+            assert!(RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(mine.as_ptr()), &mut root).is_ok());
+            assert!(RegOverridePredefKey(HKEY_CURRENT_USER, Some(root)).is_ok());
+            let on = register();
+            let tagged = keys(root, r"Software\Classes\SystemFileAssociations\.mkv");
+            unregister();
+            let left = [r"Software\Classes\SystemFileAssociations", r"Software\RegisteredApplications", r"Software\Classes\.jpg\OpenWithProgids", APP, PROG, r"Software\Classes\LeoView.mkv"].map(|k| keys(root, k));
+            let _ = RegOverridePredefKey(HKEY_CURRENT_USER, None);
+            let _ = RegCloseKey(root);
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(mine.as_ptr()));
+            assert!(on && tagged == (0, 1), "{tagged:?}");
+            assert_eq!(left, [(0, 0); 6]);
+        }
+    }
 
     #[test]
     fn clipboard_bitmap_becomes_a_readable_bmp() {

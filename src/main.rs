@@ -237,6 +237,8 @@ enum Cmd {
     Lock,
     Explore,
     Delete,
+    /// For good, not to the Recycle Bin.
+    Erase,
     ByFolder,
     ByDate,
     ByName,
@@ -253,7 +255,8 @@ enum Cmd {
 enum Todo {
     Open,
     SaveAs(PathBuf),
-    Delete(PathBuf),
+    /// The file, and whether it skips the Recycle Bin.
+    Delete(PathBuf, bool),
     Full,
     Import,
     Export,
@@ -318,7 +321,7 @@ const MAIN_MENU: &[Item] = &[
     (Cmd::Backdrop, Ic::Backdrop, "Change backdrop", "B"),
     (Cmd::Bars, Ic::Strip, "Settings...", ""),
     (Cmd::Explore, Ic::Explore, "Show in folder", "W"),
-    (Cmd::Delete, Ic::Delete, "Move to Recycle Bin", "Del Del"),
+    (Cmd::Delete, Ic::Delete, "Move to Recycle Bin", "Del"),
 ];
 
 /// The settings: how the bars come and go. Each click on a row takes the next choice; the first one is the default.
@@ -328,25 +331,31 @@ const BARS: &[Item] = &[
     (Cmd::Bar(ZONE), Ic::Fit, "Hover area", ""),
     (Cmd::Bar(APPEAR), Ic::Compare, "Appear", ""),
     (Cmd::Bar(LEAVE), Ic::Cancel, "Disappear", ""),
+    (Cmd::Bar(DEL), Ic::Delete, "Delete", ""),
+    (Cmd::Bar(ERASE), Ic::Delete, "Shift+Delete", ""),
     (Cmd::Import, Ic::Open, "Import settings...", ""),
     (Cmd::Export, Ic::Save, "Export settings...", ""),
 ];
-const CHOICES: [&[&str]; 5] = [
+const CHOICES: [&[&str]; 7] = [
     &["On hover", "Always", "In a window", "Never"],
     &["On hover", "Always", "In a window", "Never"],
     &["Bottom edge", "Lower third"],
     &["Softly", "At once"],
     &["Softly", "After a second", "At once"],
+    &["At once", "Press twice"],
+    &["Ask first", "At once"],
 ];
 const RIBBON: usize = 0;
 const TOOLBAR: usize = 1;
 const ZONE: usize = 2;
 const APPEAR: usize = 3;
 const LEAVE: usize = 4;
+const DEL: usize = 5;
+const ERASE: usize = 6;
 
 /// Toolbar and main menu leave a gap with a thin line before these.
 fn gaps(items: &[Item]) -> i32 {
-    let first = |c| matches!(c, Cmd::Fit | Cmd::Filters | Cmd::Copy | Cmd::Strip | Cmd::ByFolder | Cmd::Explore | Cmd::Import);
+    let first = |c| matches!(c, Cmd::Fit | Cmd::Filters | Cmd::Copy | Cmd::Strip | Cmd::ByFolder | Cmd::Explore | Cmd::Bar(DEL) | Cmd::Import);
     items.iter().filter(|i| first(i.0)).count() as i32
 }
 
@@ -374,7 +383,7 @@ const HELP: &[(&str, &str)] = &[
     ("Ctrl+Shift+S", "Save as..."),
     ("Ctrl+C  /  Ctrl+V", "Copy / paste a picture"),
     ("Ctrl+Z  /  Ctrl+Y", "Undo / redo"),
-    ("Del, Del", "Move to Recycle Bin"),
+    ("Del  /  Shift+Del", "Recycle Bin / delete for good"),
     ("W", "Show in folder"),
     ("Left / Right, Ctrl+wheel", "Previous / next"),
     ("Home / End", "First / last"),
@@ -521,7 +530,7 @@ struct App {
     fade: f32,
     filters: bool,
     /// One choice per row of `BARS`.
-    bars: [usize; 5],
+    bars: [usize; 7],
     info: bool,
     help: bool,
     help_y: i32,
@@ -577,7 +586,11 @@ impl App {
             self.doc.take_if(|d| d.path.is_none());
         } else {
             self.dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
-            self.aim(p);
+            self.aim(p.clone());
+            // Opened on purpose: it plays. Only browsing past a video leaves it still.
+            if shell::is_video(&p) && !self.playing && p.exists() {
+                self.start(p);
+            }
         }
         self.scan();
     }
@@ -1546,13 +1559,17 @@ impl App {
             }
             Cmd::Delete => {
                 let Some(p) = self.target.clone().filter(|_| self.shown() || self.error.is_some()) else { return };
-                if self.delete_ready.as_ref() == Some(&p) {
+                if self.bars[DEL] == 0 || self.delete_ready.as_ref() == Some(&p) {
                     self.delete_ready = None;
-                    self.todo.push(Todo::Delete(p));
+                    self.todo.push(Todo::Delete(p, false));
                 } else {
                     self.say_for(&format!("Press Del again to move {} to the Recycle Bin", self.name()), 3000);
                     self.delete_ready = Some(p);
                 }
+            }
+            Cmd::Erase => {
+                let p = self.target.clone().filter(|_| self.shown() || self.error.is_some());
+                self.todo.extend(p.map(|p| Todo::Delete(p, true)));
             }
             Cmd::ByFolder => self.resort(Sort::Folder),
             Cmd::ByDate => self.resort(Sort::Date),
@@ -1656,8 +1673,11 @@ impl App {
                         self.say_for("The video broke off here. Space starts it again", 4000);
                     } else if let Some(p) = &self.target {
                         trace("video opened elsewhere");
-                        shell::open_elsewhere(p);
-                        self.say_for("Windows has no decoder for this video, opening your video player", 5000);
+                        let why = "Windows has no decoder for this video";
+                        match shell::open_elsewhere(p) {
+                            Some(who) => self.say_for(&format!("{why}, opening {who}"), 5000),
+                            None => self.say_for(&format!("{why}. The HEVC or AV1 extension from the Microsoft Store adds one"), 8000),
+                        }
                     }
                 }
             }
@@ -1780,7 +1800,7 @@ impl App {
         self.c.text(&tip, t, Font::Small, TEXT, 1);
     }
 
-    fn deleted(&mut self, p: &Path) {
+    fn deleted(&mut self, p: &Path, forever: bool) {
         let name = self.name();
         self.kept.remove(p);
         self.files.retain(|e| e.path != p);
@@ -1792,7 +1812,7 @@ impl App {
             self.jump(self.idx.min(self.files.len() - 1));
         }
         self.retitle();
-        self.say(&format!("{name} is in the Recycle Bin"));
+        self.say(&format!("{name} is {}", if forever { "deleted" } else { "in the Recycle Bin" }));
     }
 
     fn key(&mut self, vk: VIRTUAL_KEY, repeat: bool) -> bool {
@@ -1880,6 +1900,7 @@ impl App {
             (_, _, _, VK_HOME) => Cmd::First,
             (_, _, _, VK_END) => Cmd::Last,
             (_, _, _, VK_SPACE) => Cmd::Fit,
+            (_, true, _, VK_DELETE) => Cmd::Erase,
             (_, _, _, VK_DELETE) => Cmd::Delete,
             (_, _, _, VK_F1 | VK_OEM_2) => Cmd::Help,
             (_, _, _, VK_ESCAPE) => Cmd::Escape,
@@ -2695,17 +2716,19 @@ impl App {
                     let bright = if i == self.idx || self.over == Hit::Thumb(i) { 1. } else { 0.65 };
                     self.c.image(&t, r.x, r.y, bright);
                 }
-                Some(None) => {
-                    self.c.fill(r, 0x24262B, 1.);
-                    let ext = ext_of(&self.files[i].path).to_uppercase();
-                    self.c.text(&ext, r, Font::Small, MUTED, 1);
-                }
+                Some(None) => self.c.fill(r, 0x24262B, 1.),
                 None => self.c.fill(r, 0x1C1E22, 1.),
             }
             if shell::is_video(&self.files[i].path) {
                 let (m, k) = (r.mid(), self.px(28));
                 self.c.round(rc(m.0 - k / 2, m.1 - k / 2, k, k), k as f32, 0, 0.55, 0.);
                 self.c.play_mark(m, self.px(11), TEXT);
+            }
+            if let Some(k) = shell::kind(&ext_of(&self.files[i].path)) {
+                let (w, h, m) = (self.c.width(k.tag, Font::Small) + self.px(10), self.px(17), self.px(4));
+                let b = rc(r.x + m, r.y + r.h - m - h, w, h);
+                self.c.round(b, 4. * self.s, k.color, 1., 0.);
+                self.c.text(k.tag, b, Font::Small, 0xFFFFFF, 1);
             }
             if i == self.idx {
                 self.c.round(r.grow(self.px(2)), 4. * self.s, GOLD, 1., 2. * self.s);
@@ -3069,7 +3092,7 @@ struct Settings {
     rect: [i32; 4],
     sort: Sort,
     flip: bool,
-    bars: [usize; 5],
+    bars: [usize; 7],
     info: bool,
     backdrop: usize,
     volume: i32,
@@ -3080,7 +3103,7 @@ impl Settings {
         PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("LeoView").join("settings.txt")
     }
     fn parse(s: &str) -> Settings {
-        let mut o = Settings { max: true, rect: [0; 4], sort: Sort::Folder, flip: false, bars: [0; 5], info: false, backdrop: 0, volume: 80 };
+        let mut o = Settings { max: true, rect: [0; 4], sort: Sort::Folder, flip: false, bars: [0; 7], info: false, backdrop: 0, volume: 80 };
         for (k, v) in s.lines().filter_map(|l| l.split_once('=')) {
             let yes = v == "1";
             match k {
@@ -3098,7 +3121,7 @@ impl Settings {
                 }
                 "reverse" => o.flip = yes,
                 "bars" => {
-                    for (i, v) in v.split(',').take(5).enumerate() {
+                    for (i, v) in v.split(',').take(7).enumerate() {
                         o.bars[i] = v.parse().ok().filter(|n| *n < CHOICES[i].len()).unwrap_or(0);
                     }
                 }
@@ -3179,10 +3202,11 @@ fn perform(h: HWND, t: Todo) {
                 });
             }
         }
-        Todo::Delete(p) => {
+        Todo::Delete(p, forever) => {
             with_app(|a| a.stop()); // it holds the file open
-            let ok = shell::recycle(h, &p);
-            with_app(|a| if ok { a.deleted(&p) } else { a.say("Not deleted") });
+            let ask = with_app(|a| a.bars[ERASE] == 0).unwrap_or(true);
+            let ok = shell::delete(h, &p, forever, ask);
+            with_app(|a| if ok { a.deleted(&p, forever) } else { a.say("Not deleted") });
         }
         Todo::Full => {
             full_screen(h);
@@ -3531,10 +3555,10 @@ mod tests {
         assert_eq!(names(&v), ["a1.jpg", "a2.jpg", "a10.jpg"]);
         sort_files(&mut v, Sort::Date, false);
         assert_eq!(names(&v), ["a2.jpg", "a1.jpg", "a10.jpg"]);
-        let s = Settings { max: false, rect: [-5, 10, 900, 700], sort: Sort::Name, flip: true, bars: [3, 2, 1, 0, 2], info: true, backdrop: 3, volume: 35 };
+        let s = Settings { max: false, rect: [-5, 10, 900, 700], sort: Sort::Name, flip: true, bars: [3, 2, 1, 0, 2, 1, 1], info: true, backdrop: 3, volume: 35 };
         assert_eq!(Settings::parse(&s.text()), s);
         assert!(Settings::parse("window=1,2\nbackdrop=99\njunk").max);
-        assert_eq!(Settings::parse("bars=9,1,x").bars, [0, 1, 0, 0, 0]);
+        assert_eq!(Settings::parse("bars=9,1,x").bars, [0, 1, 0, 0, 0, 0, 0]);
         assert!(same(Path::new("C:/A/Фото.JPG"), Path::new("c:/a/фото.jpg")) && !same(Path::new("a.jpg"), Path::new("b.jpg")));
     }
 }

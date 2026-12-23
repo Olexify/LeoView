@@ -6,7 +6,7 @@ license = "MIT"
 description = "Fast no-UI image viewer with instant crop and filters"
 
 [dependencies]
-fast_image_resize = { version = "6.2.0", features = ["rayon"] }
+fast_image_resize = { version = "6.2.0", features = ["rayon", "only_u8x4"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "pnm", "hdr", "dds"] }
 kamadak-exif = "0.6.2"
 moxcms = "0.9.3"
