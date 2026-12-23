@@ -391,7 +391,7 @@ const HELP: &[(&str, &str)] = &[
     ("T  /  I", "Keep the ribbon up / photo info"),
     ("Right-click a bar", "How the bars appear and leave"),
     ("Space on a video", "Play / pause, Esc returns to the still"),
-    ("Left / Right in a video", "5 seconds back / on, with Shift 30"),
+    ("Left / Right in a video", "Jump 5 s, Shift 30 s. Paused: previous / next"),
     ("Up / Down, wheel,  M", "Volume, mute"),
     ("[  /  ]     ,  /  .     L", "Speed, one frame back / on, repeat"),
     ("Ctrl+C  /  Ctrl+S in a video", "Copy / save this frame"),
@@ -710,8 +710,8 @@ impl App {
     fn aim(&mut self, p: PathBuf) {
         if self.target.as_ref() != Some(&p) {
             self.error = None; // it belongs to the file we are leaving
-            // From video to video it keeps playing; a picture just shows.
-            let on = self.playing && shell::is_video(&p);
+            // From a playing video to the next it keeps playing; from a paused one, or to a picture, it just shows.
+            let on = self.playing && !self.paused() && shell::is_video(&p);
             self.stop();
             if on {
                 self.start(p.clone());
@@ -791,6 +791,11 @@ impl App {
     /// The video on screen: a still with a play button until it plays.
     fn video(&self) -> Option<&Path> {
         self.target.as_deref().filter(|p| self.shown() && shell::is_video(p))
+    }
+
+    /// The picture on screen is a video's still, also while the next file is loading.
+    fn on_video(&self) -> bool {
+        self.doc.as_ref().and_then(|d| d.path.as_deref()).is_some_and(shell::is_video)
     }
 
     fn shown(&self) -> bool {
@@ -1093,7 +1098,7 @@ impl App {
         let saving = path.is_some_and(|p| self.replacing.iter().any(|r| same(r, p)));
         if saving {
             self.say("Still saving this file, one moment");
-        } else if self.video().is_some() {
+        } else if self.on_video() {
             self.say("Editing is for pictures. Space plays the video");
         } else {
             return false;
@@ -1326,7 +1331,7 @@ impl App {
         }
         #[rustfmt::skip]
         let edits = matches!(c, Cmd::CropTool | Cmd::SelectAll | Cmd::Filters | Cmd::Preset(_) | Cmd::Auto | Cmd::Lift | Cmd::Save | Cmd::SaveAs);
-        if edits && !(self.playing && c == Cmd::Save) && self.video().is_some() && self.locked() {
+        if edits && !(self.playing && c == Cmd::Save) && self.on_video() && self.locked() {
             return;
         }
         let mid = self.area().mid();
@@ -1612,6 +1617,10 @@ impl App {
         }
     }
 
+    fn paused(&self) -> bool {
+        self.player.as_ref().is_some_and(|v| v.paused())
+    }
+
     fn loudness(&self) -> f64 {
         if self.mute { 0. } else { self.volume as f64 / 100. }
     }
@@ -1804,6 +1813,7 @@ impl App {
         }
         let film = |on: bool| match vk {
             _ if ctrl || !on => None,
+            VK_LEFT | VK_RIGHT if !shift && self.paused() => None, // previous / next file, as on a picture
             VK_LEFT | VK_RIGHT => Some(Cmd::Seek(arrow.0 as i32 * if shift { 30 } else { 5 })),
             VK_UP | VK_ADD | VK_OEM_PLUS => Some(Cmd::Volume(5)),
             VK_DOWN | VK_SUBTRACT | VK_OEM_MINUS => Some(Cmd::Volume(-5)),
