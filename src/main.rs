@@ -62,6 +62,7 @@ const T_CURSOR: usize = 3;
 const T_HIDE: usize = 4;
 /// Repeats, but only while Windows holds our loop (moving the window, a dialog) and a video runs.
 const T_VIDEO: usize = 5;
+const T_SLIDE: usize = 6;
 
 // ---------------------------------------------------------------- documents
 
@@ -235,6 +236,7 @@ enum Cmd {
     Info,
     Backdrop,
     Lock,
+    Slides,
     Explore,
     Delete,
     /// For good, not to the Recycle Bin.
@@ -257,6 +259,7 @@ enum Todo {
     SaveAs(PathBuf),
     /// The file, and whether it skips the Recycle Bin.
     Delete(PathBuf, bool),
+    Restore(PathBuf),
     Full,
     Import,
     Export,
@@ -318,6 +321,7 @@ const MAIN_MENU: &[Item] = &[
     (Cmd::ByDate, Ic::Date, "Sort by date", "M"),
     (Cmd::ByName, Ic::Name, "Sort by name", "N"),
     (Cmd::ByRandom, Ic::Shuffle, "Shuffle", ""),
+    (Cmd::Slides, Ic::Next, "Slideshow", "S"),
     (Cmd::Backdrop, Ic::Backdrop, "Change backdrop", "B"),
     (Cmd::Bars, Ic::Strip, "Settings...", ""),
     (Cmd::Explore, Ic::Explore, "Show in folder", "W"),
@@ -382,13 +386,13 @@ const HELP: &[(&str, &str)] = &[
     ("Ctrl+S", "Save a copy (_crop, _edit), never overwrites"),
     ("Ctrl+Shift+S", "Save as..."),
     ("Ctrl+C  /  Ctrl+V", "Copy / paste a picture"),
-    ("Ctrl+Z  /  Ctrl+Y", "Undo / redo"),
+    ("Ctrl+Z  /  Ctrl+Y", "Undo (also a Del) / redo"),
     ("Del  /  Shift+Del", "Recycle Bin / delete for good"),
     ("W", "Show in folder"),
     ("Left / Right, Ctrl+wheel", "Previous / next"),
     ("Home / End", "First / last"),
     ("Wheel, + / -", "Zoom at the cursor"),
-    ("Space, double-click", "Fit / 100%"),
+    ("Space, double-click", "Fit / 100%  (also Ctrl+0 / Ctrl+1)"),
     ("Up / Down, R", "Rotate"),
     ("H  /  V", "Mirror / flip"),
     ("L", "Keep zoom and place on the next picture"),
@@ -406,7 +410,7 @@ const HELP: &[(&str, &str)] = &[
     ("Ctrl+C  /  Ctrl+S in a video", "Copy / save this frame"),
     ("B", "Backdrop: checker, black, white, grey, magenta"),
     ("N  /  M", "Sort by name / date (again: reverse)"),
-    ("F or F11", "Full screen"),
+    ("F or F11  /  S", "Full screen / slideshow"),
     ("Esc  /  Ctrl+W", "Step back, then close / close"),
 ];
 
@@ -538,6 +542,12 @@ struct App {
     backdrop: usize,
     toast: Option<String>,
     delete_ready: Option<PathBuf>,
+    /// The last file sent to the Recycle Bin, with its edits: Ctrl+Z brings it back until something newer can be undone.
+    binned: Option<(PathBuf, History)>,
+    /// Where each video was left, for coming back to it.
+    left_at: HashMap<PathBuf, f64>,
+    /// The slideshow runs. Each picture that arrives sets the timer for the next one.
+    slides: bool,
     /// Told once that edits are not saved; the next close goes through.
     leaving: bool,
     full: Option<WINDOWPLACEMENT>,
@@ -794,6 +804,7 @@ impl App {
                 self.keep_edits();
                 self.doc = None;
                 self.error = Some(e.clone());
+                self.next_slide();
                 self.clear_sel();
                 self.retitle();
                 self.dirty = true;
@@ -850,7 +861,8 @@ impl App {
         }
         self.prefetch();
         self.retitle();
-        if self.full.is_some() && !self.leaving {
+        self.next_slide();
+        if self.full.is_some() && !self.leaving && !self.slides {
             self.say(&self.label());
         }
         self.dirty = true;
@@ -1055,16 +1067,19 @@ impl App {
     }
     /// One step of everything that moves. False: nothing to draw.
     fn tick(&mut self) -> bool {
-        let animating = self.animating();
-        let draw = animating
-            | self.player.as_mut().is_some_and(|v| {
-                let first = !v.ready();
-                let new = v.tick();
-                if first && new {
-                    trace("video plays");
+        let mut draw = self.animating();
+        if let Some(v) = &mut self.player {
+            let first = !v.ready();
+            let new = v.tick();
+            draw |= new;
+            if first && new {
+                trace("video plays");
+                if let Some(t) = self.target.as_ref().and_then(|p| self.left_at.remove(p)) {
+                    v.seek(t);
+                    self.say_for(&format!("Goes on at {}. Home starts over", clock(t)), 3000);
                 }
-                new
-            });
+            }
+        }
         let dt = self.last_tick.elapsed().as_secs_f64().min(0.05);
         self.last_tick = Instant::now();
         if let Some(g) = &self.glide {
@@ -1097,6 +1112,20 @@ impl App {
     fn say(&mut self, s: &str) {
         self.say_for(s, 2200);
     }
+    fn next_slide(&self) {
+        if self.slides {
+            unsafe { SetTimer(Some(self.hwnd), T_SLIDE, 4000, None) };
+        }
+    }
+
+    fn end_slides(&mut self) {
+        if std::mem::take(&mut self.slides) {
+            let _ = unsafe { KillTimer(Some(self.hwnd), T_SLIDE) };
+            player::keep_awake(false);
+            self.say("Slideshow stopped");
+        }
+    }
+
     fn say_for(&mut self, s: &str, ms: u32) {
         (self.toast, self.leaving) = (Some(s.to_string()), false);
         unsafe { SetTimer(Some(self.hwnd), T_TOAST, ms, None) };
@@ -1131,6 +1160,7 @@ impl App {
         }
         d.hist.undo.push(d.hist.now.clone());
         d.hist.redo.clear();
+        self.binned = None;
         self.apply(e);
     }
 
@@ -1330,7 +1360,13 @@ impl App {
     fn asleep(&self, c: Cmd) -> bool {
         let h = self.doc.as_ref().map(|d| &d.hist);
         match c {
-            Cmd::Undo => h.is_none_or(|h| h.undo.is_empty()),
+            Cmd::Undo => self.binned.is_none() && h.is_none_or(|h| h.undo.is_empty()),
+            Cmd::TurnRight | Cmd::Mirror | Cmd::Flip | Cmd::CropTool | Cmd::Filters | Cmd::Auto | Cmd::SaveAs => h.is_none() || self.on_video(),
+            Cmd::Save => h.is_none() || self.on_video() && !self.playing,
+            Cmd::Copy | Cmd::Fit => h.is_none(),
+            Cmd::CopyPath | Cmd::Explore | Cmd::Delete => self.target.is_none(),
+            Cmd::Slides => self.files.len() < 2,
+            Cmd::Prev | Cmd::Next => self.files.len() < 2 && self.target.is_some() || self.files.is_empty(),
             Cmd::Compare => h.is_none_or(|h| h.now.adj == Adjust::default()),
             _ => false,
         }
@@ -1456,6 +1492,7 @@ impl App {
                     self.todo.push(Todo::SaveAs(p.with_file_name(format!("{stem}_{}.{ext}", if self.sel.is_some() { "crop" } else { "edit" }))));
                 }
             }
+            Cmd::Undo if self.binned.is_some() => self.todo.extend(self.binned.as_ref().map(|b| Todo::Restore(b.0.clone()))),
             Cmd::Undo => self.step_history(true),
             Cmd::Redo => self.step_history(false),
             Cmd::Filters => {
@@ -1575,6 +1612,16 @@ impl App {
             Cmd::ByDate => self.resort(Sort::Date),
             Cmd::ByName => self.resort(Sort::Name),
             Cmd::ByRandom => self.resort(Sort::Random),
+            Cmd::Slides if self.files.len() < 2 => self.say("A slideshow needs more than one picture in the folder"),
+            Cmd::Slides => {
+                self.slides = true;
+                if self.full.is_none() {
+                    self.todo.push(Todo::Full);
+                }
+                player::keep_awake(true);
+                self.next_slide();
+                self.say("Slideshow. Any key stops it, arrows go on by hand");
+            }
             Cmd::Full => self.todo.push(Todo::Full),
             Cmd::Help => (self.help, self.help_y) = (!self.help, 0),
             Cmd::Reload => self.reload(),
@@ -1627,7 +1674,10 @@ impl App {
 
     fn stop(&mut self) {
         if std::mem::take(&mut self.playing) {
-            self.player = None;
+            if let (Some(v), Some(p)) = (self.player.take().filter(|v| v.ready()), &self.target) {
+                let (at, len) = (v.at(), v.length());
+                if at > 10. && at < len - 10. { self.left_at.insert(p.clone(), at) } else { self.left_at.remove(p) };
+            }
             self.play_id += 1;
             player::keep_awake(false);
             self.dirty = true;
@@ -1669,6 +1719,7 @@ impl App {
                 Said::Failed => {
                     let began = self.player.as_ref().is_some_and(|v| v.ready());
                     self.stop();
+                    self.target.as_ref().map(|p| self.left_at.remove(p)); // not back to the broken spot
                     if began {
                         self.say_for("The video broke off here. Space starts it again", 4000);
                     } else if let Some(p) = &self.target {
@@ -1794,15 +1845,14 @@ impl App {
         } else {
             (DECK[i].1.to_string(), place[i].mid().0)
         };
-        let w = self.c.width(&tip, Font::Small) + self.px(18);
-        let t = rc((x - w / 2).clamp(0, (self.c.w - w).max(0)), r.y - self.px(32), w, self.px(26));
-        self.c.panel(t, 6. * self.s);
-        self.c.text(&tip, t, Font::Small, TEXT, 1);
+        self.tip(&tip, x, r.y);
     }
 
     fn deleted(&mut self, p: &Path, forever: bool) {
         let name = self.name();
-        self.kept.remove(p);
+        self.keep_edits();
+        let hist = self.kept.remove(p).unwrap_or_default();
+        self.binned = (!forever).then(|| (p.to_path_buf(), hist));
         self.files.retain(|e| e.path != p);
         self.doc = None;
         self.target = None;
@@ -1812,7 +1862,20 @@ impl App {
             self.jump(self.idx.min(self.files.len() - 1));
         }
         self.retitle();
-        self.say(&format!("{name} is {}", if forever { "deleted" } else { "in the Recycle Bin" }));
+        if forever { self.say(&format!("{name} is deleted")) } else { self.say_for(&format!("{name} is in the Recycle Bin. Ctrl+Z brings it back"), 4000) }
+    }
+
+    fn restored(&mut self, ok: bool) {
+        let Some((p, hist)) = self.binned.take() else { return };
+        if !ok {
+            return self.say(&format!("{} can't be brought back from here. Look in the Recycle Bin", p.file_name().unwrap_or_default().display()));
+        }
+        self.keep_edits();
+        self.kept.insert(p.clone(), hist);
+        self.dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
+        self.aim(p);
+        self.scan();
+        self.say(&format!("{} is back", self.target.as_ref().unwrap().file_name().unwrap_or_default().display()));
     }
 
     fn key(&mut self, vk: VIRTUAL_KEY, repeat: bool) -> bool {
@@ -1820,6 +1883,54 @@ impl App {
         let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
         let ch = if (0x30..=0x5A).contains(&vk.0) { vk.0 as u8 as char } else { '\0' };
         let sel = self.sel.is_some();
+        // Arrows walk on in a slideshow; every other key only stops it.
+        if self.slides && !matches!(vk, VK_LEFT | VK_RIGHT | VK_PRIOR | VK_NEXT | VK_SHIFT | VK_CONTROL | VK_MENU) {
+            self.end_slides();
+            return true;
+        }
+        // Help and menus take the keys that move around in them; the picture behind stays as it is.
+        if self.help {
+            let rows = match vk {
+                VK_UP => -1,
+                VK_DOWN => 1,
+                VK_PRIOR => -10,
+                VK_NEXT | VK_SPACE => 10,
+                VK_HOME => -1000,
+                VK_END => 1000,
+                _ => 0,
+            };
+            if rows != 0 {
+                self.help_y += rows * self.px(26); // paint_help keeps it in range
+                self.dirty = true;
+                return true;
+            }
+        }
+        if let Some(items) = self.menu.as_ref().map(|m| m.items).filter(|m| *m != SEL_MENU) {
+            let n = items.len() as isize;
+            let on = if let Hit::Item(i) = self.over { Some(i as isize) } else { None };
+            let step = match vk {
+                VK_UP => -1,
+                VK_DOWN => 1,
+                VK_RETURN | VK_SPACE => {
+                    if let (Some(i), false) = (on, repeat) {
+                        self.pick(i as usize);
+                    }
+                    return true;
+                }
+                _ => 0,
+            };
+            if step != 0 {
+                let from = on.unwrap_or(if step > 0 { -1 } else { n });
+                let to = (1..=n).map(|k| (from + step * k).rem_euclid(n) as usize).find(|&i| !self.asleep(items[i].0));
+                self.over = to.map_or(self.over, Hit::Item);
+                self.dirty = true;
+                return true;
+            }
+        }
+        if vk == VK_APPS {
+            self.menu_by_key();
+            return true;
+        }
         let arrow = match vk {
             VK_LEFT => (-1., 0.),
             VK_RIGHT => (1., 0.),
@@ -1864,6 +1975,14 @@ impl App {
             (true, _, _, VK_DOWN) => Cmd::ZoomOut,
             (_, _, _, VK_ADD | VK_OEM_PLUS) => Cmd::ZoomIn,
             (_, _, _, VK_SUBTRACT | VK_OEM_MINUS) => Cmd::ZoomOut,
+            (true, _, '0', _) if !self.playing => {
+                self.glide_to(self.fit_zoom(), self.area().mid(), true);
+                return true;
+            }
+            (true, _, '1', _) if !self.playing => {
+                self.glide_to(1., self.area().mid(), false);
+                return true;
+            }
             (true, ..) => return false,
             (_, _, 'P', _) if sel => Cmd::Pixelate,
             (_, _, 'Z', _) if sel => Cmd::ZoomSel,
@@ -1888,6 +2007,7 @@ impl App {
             (_, _, _, VK_F6) => Cmd::Lift,
             (_, _, 'T', _) => Cmd::Strip,
             (_, _, 'I', _) | (_, _, _, VK_F2) => Cmd::Info,
+            (_, _, 'S', _) => Cmd::Slides,
             (_, _, 'B', _) => Cmd::Backdrop,
             (_, _, 'L', _) => Cmd::Lock,
             (_, _, 'W', _) => Cmd::Explore,
@@ -1895,7 +2015,7 @@ impl App {
             (_, _, 'M', _) => Cmd::ByDate,
             (_, _, 'F', _) | (_, _, _, VK_F11) => Cmd::Full,
             (_, _, d @ '0'..='9', _) => Cmd::Preset(d as usize - '0' as usize),
-            (_, _, _, VK_LEFT | VK_PRIOR) => Cmd::Prev,
+            (_, _, _, VK_LEFT | VK_PRIOR | VK_BACK) => Cmd::Prev,
             (_, _, _, VK_RIGHT | VK_NEXT) => Cmd::Next,
             (_, _, _, VK_HOME) => Cmd::First,
             (_, _, _, VK_END) => Cmd::Last,
@@ -1955,7 +2075,7 @@ impl App {
     }
     /// The track; the grab zone is taller.
     fn slider(&self, i: usize) -> Rc {
-        let (p, n, gap) = (self.filters_panel(), SLIDERS.len() as i32, self.px(22));
+        let (p, n, gap) = (self.filters_panel(), SLIDERS.len() as i32, self.px(if self.c.w < self.px(1200) { 14 } else { 22 }));
         let w = self.px(150).min((p.w - self.px(24)) / n - gap).max(8);
         rc((p.w - (w + gap) * n + gap) / 2 + (w + gap) * i as i32, p.y + self.px(130), w, self.px(4))
     }
@@ -2061,6 +2181,7 @@ impl App {
 
     fn press(&mut self, p: (i32, i32), ctrl: bool, right: bool, double: bool) {
         self.mouse = p;
+        self.end_slides();
         if self.help {
             self.help = false;
             self.dirty = true;
@@ -2085,6 +2206,7 @@ impl App {
                 if let Some(d) = &mut self.doc {
                     d.hist.undo.push(d.hist.now.clone());
                     d.hist.redo.clear();
+                    self.binned = None;
                 }
                 self.slide(i, p.0);
                 Drag::Slider(i)
@@ -2273,14 +2395,7 @@ impl App {
                 Hit::Deck(i) => self.run(DECK[i].0),
                 Hit::Chip(i) => self.run(Cmd::Preset(i)),
                 Hit::Thumb(i) => self.jump(i),
-                Hit::Item(i) => {
-                    if let Some(m) = self.menu.take() {
-                        self.run(m.items[i].0);
-                        if let Cmd::Bar(_) = m.items[i].0 {
-                            self.menu = Some(m); // stays open for the next choice
-                        }
-                    }
-                }
+                Hit::Item(i) => self.pick(i),
                 Hit::Ratio(i) => {
                     self.ratio = i;
                     if let (Some(s), Some(r)) = (self.sel, RATIOS[i].1) {
@@ -2292,6 +2407,23 @@ impl App {
             _ => {}
         }
         self.over = self.hit(p);
+    }
+
+    fn pick(&mut self, i: usize) {
+        if let Some(m) = self.menu.take() {
+            self.run(m.items[i].0);
+            if let Cmd::Bar(_) = m.items[i].0 {
+                self.menu = Some(m); // stays open for the next choice
+            }
+        }
+    }
+
+    /// The menu key or Shift+F10: at the mouse, or in the middle when it is elsewhere.
+    fn menu_by_key(&mut self) {
+        let at = if rc(0, 0, self.c.w, self.c.h).has(self.mouse) { self.mouse } else { self.area().mid() };
+        self.menu = Some(Menu { at, items: if self.sel.is_some() { SEL_MENU } else { MAIN_MENU } });
+        self.over = Hit::Item(0);
+        self.dirty = true;
     }
 
     fn pop_sel_menu(&mut self, p: (i32, i32), rightwards: bool) {
@@ -2495,9 +2627,7 @@ impl App {
         if self.filters {
             self.paint_filters();
         }
-        if self.info {
-            self.paint_info();
-        }
+        let info = if self.info { self.paint_info() } else { Rc::default() };
         if self.video().is_some() && !self.playing {
             let (m, k) = (self.dest().and(self.area()).mid(), self.px(76));
             self.c.round(rc(m.0 - k / 2, m.1 - k / 2, k, k), k as f32, 0, 0.55, 0.);
@@ -2526,7 +2656,16 @@ impl App {
         if self.doc.is_none() && screen.is_none() {
             self.paint_empty();
         }
-        self.paint_toast();
+        if let (Hit::Thumb(i), true) = (self.over, self.up(RIBBON)) {
+            // Pinned at the edge, the ribbon has the toolbar right above it.
+            let y = if self.pinned(RIBBON) && self.up(TOOLBAR) { tools.y } else { strip.y };
+            let at = self.strip_items().iter().find(|t| t.0 == i).map(|t| t.1.mid().0);
+            if let (Some(x), Some(e)) = (at, self.files.get(i)) {
+                let name = e.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                self.tip(&name, x, y);
+            }
+        }
+        self.paint_toast(info);
         self.paint_menu();
         if self.help {
             self.paint_help();
@@ -2544,6 +2683,8 @@ impl App {
             for (i, l) in e.lines().enumerate() {
                 self.c.text(l, rc(0, mid.y + line * (i as i32 + 1), a.w, line), Font::Normal, MUTED, 1);
             }
+            let y = mid.y + line * (e.lines().count() as i32 + 1) + self.px(8);
+            self.c.text("Left / Right go on     W shows it in its folder     Del bins it", rc(0, y, a.w, line), Font::Small, MUTED, 1);
         } else if self.target.is_none() && !self.help {
             let (icon, top) = (self.px(72), mid.y - self.px(16));
             unsafe {
@@ -2553,7 +2694,7 @@ impl App {
                 }
             }
             let y = top + icon / 2 + self.px(16);
-            self.c.text("Drop a picture here, or click to open one", rc(0, y, a.w, line), Font::Bold, TEXT, 1);
+            self.c.text("Drop a picture, video or folder here, or click to open", rc(0, y, a.w, line), Font::Bold, TEXT, 1);
             self.c.text("Ctrl+V pastes, F1 shows every shortcut", rc(0, y + line, a.w, line), Font::Normal, MUTED, 1);
         }
     }
@@ -2630,6 +2771,14 @@ impl App {
         self.c.icon(&self.icons[i as usize], b.mid().0 - n / 2, b.mid().1 - n / 2, ink, accent);
     }
 
+    /// A small label centred on `x`, just above `y`.
+    fn tip(&mut self, t: &str, x: i32, y: i32) {
+        let w = (self.c.width(t, Font::Small) + self.px(18)).min(self.c.w);
+        let r = rc((x - w / 2).clamp(0, self.c.w - w), y - self.px(32), w, self.px(26));
+        self.c.panel(r, 6. * self.s);
+        self.c.text(t, r.grow(-self.px(4)), Font::Small, TEXT, 1);
+    }
+
     fn paint_tools(&mut self) {
         let (r, _) = self.tools_layout();
         self.c.panel(r, 12. * self.s);
@@ -2640,12 +2789,7 @@ impl App {
             }
             if self.over == Hit::Tool(i) {
                 self.c.round(b.grow(-self.px(2)), 8. * self.s, HOVER, 1., 0.);
-                let t = format!("{tip}   {key}");
-                let w = self.c.width(&t, Font::Small) + self.px(18);
-                let x = (b.mid().0 - w / 2).clamp(0, (self.c.w - w).max(0));
-                let tr = rc(x, r.y - self.px(32), w, self.px(26));
-                self.c.panel(tr, 6. * self.s);
-                self.c.text(&t, tr, Font::Small, TEXT, 1);
+                self.tip(&format!("{tip}   {key}"), b.mid().0, r.y);
             }
             let (ink, accent) = if self.lit(cmd) { (GOLD, GOLD) } else if self.asleep(cmd) { (FAINT, FAINT) } else { (TEXT, GOLD) };
             self.icon(icon, b, ink, accent);
@@ -2690,7 +2834,7 @@ impl App {
             let top = rc(r.x, r.y - self.px(26), r.w, self.px(18));
             self.c.text(name, top, Font::Small, if self.over == Hit::Slider(i) { TEXT } else { MUTED }, 0);
             if v != 0. {
-                self.c.text(&format!("{:+.0}", v * 100.), top, Font::Small, TEXT, 2);
+                self.c.text(&format!("{:+.0}", v * 100.), rc(top.x, top.y, top.w + self.px(4), top.h), Font::Small, TEXT, 2);
             }
             self.c.round(r, 2. * self.s, 0x4A4D55, 1., 0.);
             let (mid, x) = (r.x + r.w / 2, r.x + ((v + 1.) / 2. * r.w as f32) as i32);
@@ -2736,8 +2880,9 @@ impl App {
         }
     }
 
-    fn paint_info(&mut self) {
-        let Some(d) = &self.doc else { return };
+    /// Gives back the place it took.
+    fn paint_info(&mut self) -> Rc {
+        let Some(d) = &self.doc else { return Rc::default() };
         let mut lines = vec![self.name()];
         let mp = d.cur.w as f64 * d.cur.h as f64 / 1e6;
         if self.video().is_none() {
@@ -2747,7 +2892,11 @@ impl App {
             lines.push(format!("{w} × {h}   {}", clock(v.length())));
         }
         if d.bytes > 0 {
-            lines.push(if d.bytes < 1 << 20 { format!("{:.0} KB", d.bytes as f64 / 1024.) } else { format!("{:.1} MB", d.bytes as f64 / 1048576.) });
+            let kind = d.path.as_deref().and_then(|p| shell::kind(&ext_of(p))).map_or(String::new(), |k| format!("{}   ", k.tag));
+            let place = if self.files.len() > 1 { format!("   {} / {}", self.idx + 1, self.files.len()) } else { String::new() };
+            let size = if d.bytes < 1 << 20 { format!("{:.0} KB", d.bytes as f64 / 1024.) } else { format!("{:.1} MB", d.bytes as f64 / 1048576.) };
+            lines.push(kind + &size + &place);
+            lines.extend(d.modified.and_then(shell::date).map(|t| format!("Changed {t}")));
         }
         lines.extend(d.exif.as_deref().map(img::exif_lines).unwrap_or_default());
         let (row, pad) = (self.px(21), self.px(12));
@@ -2758,20 +2907,29 @@ impl App {
             let line = rc(r.x + pad, r.y + pad / 2 + row * i as i32, w, row);
             self.c.text(l, line, if i == 0 { Font::Bold } else { Font::Normal }, if i == 0 { TEXT } else { 0xC4C6CC }, 0);
         }
+        r
     }
 
-    fn paint_toast(&mut self) {
+    fn paint_toast(&mut self, info: Rc) {
         let Some(t) = self.toast.clone() else { return };
         let a = self.area();
         let f = if self.c.width(&t, Font::Normal) + self.px(32) > a.w { Font::Small } else { Font::Normal };
         let (w, h) = ((self.c.width(&t, f) + self.px(32)).min(a.w - self.px(16)), self.px(36));
-        let r = rc((a.w - w) / 2, self.px(24), w, h);
+        let (x, right) = ((a.w - w) / 2, info.x + info.w + self.px(12));
+        let r = if x >= right || info.w == 0 {
+            rc(x, self.px(24), w, h)
+        } else if right + w <= a.w {
+            rc(right, self.px(24), w, h)
+        } else {
+            rc(x, info.y + info.h + self.px(12), w, h)
+        };
         self.c.panel(r, h as f32 / 2.);
         self.c.text(&t, r.grow(-self.px(12)), f, TEXT, 1);
     }
 
     fn paint_menu(&mut self) {
         let Some((r, items, chips)) = self.menu_layout() else { return };
+        self.c.round(r, 10. * self.s, PANEL, 0.9, 0.);
         self.c.panel(r, 10. * self.s);
         let (list, main) = (self.menu.as_ref().unwrap().items, chips.is_empty());
         for (i, b) in items.iter().enumerate() {
@@ -2783,11 +2941,12 @@ impl App {
             if self.over == Hit::Item(i) {
                 self.c.round(*b, 6. * self.s, HOVER, 1., 0.);
             }
-            let (side, top, on) = (b.h, i == 0 && !main, self.lit(cmd));
-            self.icon(icon, rc(b.x, b.y, side + self.px(4), b.h), if top || on { GOLD } else { TEXT }, GOLD);
+            let (side, top, on, off) = (b.h, i == 0 && !main, self.lit(cmd), self.asleep(cmd));
+            let ink = if off { FAINT } else if on { GOLD } else { TEXT };
+            self.icon(icon, rc(b.x, b.y, side + self.px(4), b.h), if top { GOLD } else { ink }, if off { FAINT } else { GOLD });
             let name = rc(b.x + side + self.px(8), b.y, b.w, b.h);
-            self.c.text(label, name, if top { Font::Bold } else { Font::Normal }, if on { GOLD } else { TEXT }, 0);
-            let (value, color) = if let Cmd::Bar(i) = cmd { (CHOICES[i][self.bars[i]], GOLD) } else { (key, MUTED) };
+            self.c.text(label, name, if top { Font::Bold } else { Font::Normal }, ink, 0);
+            let (value, color) = if let Cmd::Bar(i) = cmd { (CHOICES[i][self.bars[i]], GOLD) } else { (key, if off { FAINT } else { MUTED }) };
             self.c.text(value, rc(b.x, b.y, b.w - self.px(10), b.h), Font::Small, color, 2);
         }
         if let Some(c) = chips.first() {
@@ -2805,18 +2964,24 @@ impl App {
     fn paint_help(&mut self) {
         let half = HELP.len().div_ceil(2);
         let (row, pad, key, col) = (self.px(26), self.px(26), self.px(190), self.px(500));
-        let cols = if self.c.w > col * 2 + pad * 3 { 2 } else { 1 };
-        let col = col.min(self.c.w - pad * 2);
-        let (key, bold, plain) = if col < self.px(480) { (self.px(145), Font::Small, Font::Small) } else { (key, Font::Bold, Font::Normal) };
+        let cols = if self.c.w > self.px(430) * 2 + pad * 3 { 2 } else { 1 };
+        let col = col.min((self.c.w - pad * (cols + 1)) / cols);
+        let (key, bold, plain) = if col < self.px(480) { (self.px(if col < self.px(420) { 145 } else { 160 }), Font::Small, Font::Small) } else { (key, Font::Bold, Font::Normal) };
         let (w, h) = (col * cols + pad * (cols + 1), row * (if cols == 2 { half } else { HELP.len() }) as i32 + pad * 2);
         self.help_y = self.help_y.clamp(0, (h - self.c.h).max(0));
         let r = rc((self.c.w - w) / 2, ((self.c.h - h) / 2).max(0) - self.help_y, w, h);
+        self.c.round(r, 14. * self.s, PANEL, 0.7, 0.);
         self.c.panel(r, 14. * self.s);
         for (i, (k, what)) in HELP.iter().enumerate() {
             let (c, l) = if cols == 2 { (i / half, i % half) } else { (0, i) };
             let line = rc(r.x + pad + (col + pad) * c as i32, r.y + pad + row * l as i32, key, row);
             self.c.text(k, line, bold, GOLD, 0);
             self.c.text(what, rc(line.x + key, line.y, col - key, row), plain, TEXT, 0);
+        }
+        if h > self.c.h {
+            let (all, m) = (self.c.h - self.px(16), self.px(8));
+            let bar = rc(r.x + r.w - self.px(10), m + all * self.help_y / h, self.px(4), all * self.c.h / h);
+            self.c.round(bar, 2. * self.s, 0xFFFFFF, 0.35, 0.);
         }
     }
 
@@ -2870,6 +3035,7 @@ impl App {
                 return None;
             }
             WM_KEYDOWN => return self.key(VIRTUAL_KEY(w.0 as u16), l.0 >> 30 & 1 == 1).then_some(LRESULT(0)),
+            WM_CONTEXTMENU => self.menu_by_key(), // Shift+F10; the right button never gets here
             WM_KEYUP => {
                 if w.0 == 'O' as usize && self.compare {
                     self.compare = false;
@@ -2940,6 +3106,8 @@ impl App {
                     let _ = unsafe { KillTimer(Some(self.hwnd), id) };
                     if id == T_TOAST {
                         (self.toast, self.delete_ready, self.leaving, self.dirty) = (None, None, false, true);
+                    } else if id == T_SLIDE {
+                        if self.files.len() < 2 { self.end_slides() } else if self.slides { self.go(1) }
                     } else if id == T_HIDE {
                         if !self.near && self.tools {
                             self.raise(false);
@@ -3208,6 +3376,10 @@ fn perform(h: HWND, t: Todo) {
             let ok = shell::delete(h, &p, forever, ask);
             with_app(|a| if ok { a.deleted(&p, forever) } else { a.say("Not deleted") });
         }
+        Todo::Restore(p) => {
+            let ok = shell::restore(&p);
+            with_app(|a| a.restored(ok));
+        }
         Todo::Full => {
             full_screen(h);
             with_app(|a| a.relayout()); // bars may be pinned in a window only
@@ -3389,6 +3561,9 @@ fn main() {
             backdrop: set.backdrop,
             toast: None,
             delete_ready: None,
+            binned: None,
+            left_at: HashMap::new(),
+            slides: false,
             leaving: false,
             full: None,
             hide_cursor: false,

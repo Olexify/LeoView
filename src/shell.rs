@@ -480,6 +480,44 @@ pub fn delete(hwnd: HWND, p: &Path, forever: bool, ask: bool) -> bool {
     unsafe { SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool() && !p.exists() }
 }
 
+/// Takes the newest copy of `p` out of the Recycle Bin again. False: not there, or its place is taken.
+/// The bin keeps a pair per file: $R... is the file itself, $I... says where it came from.
+pub fn restore(p: &Path) -> bool {
+    let list = |d: PathBuf| std::fs::read_dir(d).into_iter().flatten().flatten();
+    let Some(root) = p.ancestors().last().filter(|_| !p.exists()) else { return false };
+    let mut notes: Vec<_> = list(root.join("$Recycle.Bin"))
+        .flat_map(|user| list(user.path()))
+        .filter(|e| e.file_name().to_string_lossy().starts_with("$I"))
+        .map(|e| (e.metadata().and_then(|m| m.modified()).ok(), e.path()))
+        .collect();
+    notes.sort_by(|a, b| b.cmp(a));
+    let Some(note) = notes.into_iter().map(|n| n.1).find(|n| std::fs::read(n).is_ok_and(|d| came_from(&d).is_some_and(|f| f == p))) else { return false };
+    let file = note.with_file_name(note.file_name().unwrap().to_string_lossy().replacen("$I", "$R", 1));
+    let back = std::fs::rename(file, p).is_ok();
+    if back {
+        let _ = std::fs::remove_file(note);
+    }
+    back
+}
+
+/// The path in a $I note: version, size and time (8 bytes each), then the path in UTF-16; since version 2 its length comes first.
+fn came_from(d: &[u8]) -> Option<PathBuf> {
+    let text = d.get(if *d.first()? >= 2 { 28 } else { 24 }..)?;
+    let w: Vec<u16> = text.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).take_while(|c| *c != 0).collect();
+    Some(std::ffi::OsString::from_wide(&w).into())
+}
+
+/// Date and time the way this Windows writes them.
+pub fn date(t: std::time::SystemTime) -> Option<String> {
+    let n = t.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as u64 / 100 + 116_444_736_000_000_000;
+    let f = FILETIME { dwLowDateTime: n as u32, dwHighDateTime: (n >> 32) as u32 };
+    let mut b = [0u16; 80];
+    let len = unsafe { SHFormatDateTimeW(&f, None, &mut b) } as usize;
+    // Windows mixes in invisible left-to-right marks.
+    let s: String = String::from_utf16_lossy(&b[..len.min(80)]).chars().filter(|c| !matches!(c, '\0' | '\u{200e}' | '\u{200f}')).collect();
+    (!s.is_empty()).then_some(s)
+}
+
 pub fn show_in_explorer(p: &Path) {
     use std::os::windows::process::CommandExt;
     let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", p.display())).spawn();
@@ -641,6 +679,18 @@ pub fn unregister() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recycle_bin_notes_and_dates_read_well() {
+        let text = |s: &str| s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        let p = r"C:\Bilder\Füchse 写真.jpg";
+        let new = [2u64.to_le_bytes().as_slice(), &[0; 16], &(p.encode_utf16().count() as u32 + 1).to_le_bytes(), &text(p)].concat();
+        let old = [1u64.to_le_bytes().as_slice(), &[0; 16], &text(p), &[0; 200]].concat();
+        assert_eq!((came_from(&new), came_from(&old)), (Some(p.into()), Some(p.into())));
+        assert_eq!((came_from(&[]), came_from(&[2, 0, 0])), (None, None));
+        let d = date(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000)).unwrap();
+        assert!(d.contains("23") && !d.contains('\u{200e}'), "{d}");
+    }
 
     #[test]
     fn every_format_has_its_own_look() {
