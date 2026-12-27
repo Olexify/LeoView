@@ -35,17 +35,21 @@ pub struct Loaded {
 pub fn decode(path: &Path) -> Result<Loaded, String> {
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     let r = decode_bytes(&data, ImageFormat::from_path(path).ok());
-    // Windows' own codecs cover HEIC, AVIF, JXR and camera RAW when their Store extensions are installed.
+    // Windows' own codecs cover JXR, and camera RAW when its Store extension is installed.
     r.or_else(|e| crate::shell::wic_decode(&data).map_err(|_| e))
 }
 
-const NO_CODEC: &str = "Windows has no codec for this format\nHEIC, AVIF and RAW have add-ons in the Microsoft Store";
+const NO_CODEC: &str = "Windows has no codec for this format\nCamera RAW has an add-on in the Microsoft Store";
 
 pub fn decode_bytes(data: &[u8], by_name: Option<ImageFormat>) -> Result<Loaded, String> {
     if data.starts_with(&[0xFF, 0xD8]) {
         if let Some(l) = decode_jpeg(data) {
             return Ok(l);
         }
+    }
+    // HEIC and AVIF by content, not by name: messengers and phones often call a HEIC photo .jpg.
+    if data.get(4..8) == Some(b"ftyp") {
+        return decode_heif(data);
     }
     let err = |e: image::ImageError| match e {
         image::ImageError::Unsupported(_) => NO_CODEC.to_string(),
@@ -119,6 +123,19 @@ fn decode_jpeg(data: &[u8]) -> Option<Loaded> {
     let code = exif.as_deref().and_then(image::metadata::Orientation::from_exif_chunk).map_or(1, |o| o.to_exif());
     let img = finish(Img { w, h, px, alpha: false }, d.icc_profile(), code);
     Some(Loaded { img: Arc::new(img), exif, bytes: data.len() as u64, animated: false })
+}
+
+/// HEIC and AVIF without a Windows add-on, already turned and in sRGB, so the EXIF turn is not used.
+fn decode_heif(data: &[u8]) -> Result<Loaded, String> {
+    let opt = heifer::Options::new().with_fallback_to_coded_color(true).with_max_memory_bytes(MAX_BYTES);
+    let i = heifer::decode_srgb_rgba8(data, &opt).map_err(|e| match e {
+        heifer::Error::LimitExceeded(..) => "The picture is too large",
+        heifer::Error::Container(_) | heifer::Error::Unsupported(_) => NO_CODEC,
+        _ => "The file looks damaged or cut off",
+    })?;
+    let exif = heifer::read_metadata(data).ok().and_then(|m| m.exif);
+    let img = Img::new(i.width, i.height, i.data);
+    Ok(Loaded { img: Arc::new(img), exif, bytes: data.len() as u64, animated: false })
 }
 
 pub fn finish(mut img: Img, icc: Option<Vec<u8>>, code: u8) -> Img {
@@ -828,6 +845,53 @@ mod tests {
         assert_eq!((l.img.w, l.img.h), (32, 16));
         assert!(l.exif.is_some());
         assert!(!j.windows(6).any(|w| w == b"SECRET"));
+    }
+
+    #[test]
+    fn a_heic_named_jpg_opens() {
+        let l = decode_bytes(include_bytes!("testdata/small.heic"), Some(ImageFormat::Jpeg)).unwrap();
+        assert_eq!((l.img.w, l.img.h), (210, 130));
+        let near = |x: usize, y: usize, want: [u8; 3]| {
+            let at = (y * 210 + x) * 4;
+            assert!(l.img.px[at..at + 3].iter().zip(want).all(|(a, b)| a.abs_diff(b) < 12), "{x},{y}: {:?}", &l.img.px[at..at + 4]);
+        };
+        near(20, 20, [200, 39, 60]);
+        near(190, 110, [40, 215, 180]);
+    }
+
+    #[test]
+    fn a_broken_heic_named_jpg_gets_a_message_and_no_crash() {
+        let mut f = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic".to_vec();
+        assert_eq!(decode_bytes(&f, Some(ImageFormat::Jpeg)).err().unwrap(), NO_CODEC);
+        f.extend([0xFF; 64]);
+        assert!(decode_bytes(&f, Some(ImageFormat::Jpeg)).is_err());
+    }
+
+    /// `LEO_DIR=folder cargo test --release -- --ignored whole_folder --nocapture`: opens every picture in it.
+    /// With LEO_DUMP=folder every 25th (all, in a small folder) is also written there as raw RGBA.
+    #[test]
+    #[ignore]
+    fn whole_folder() {
+        let (dir, dump) = (std::env::var("LEO_DIR").unwrap(), std::env::var("LEO_DUMP").ok());
+        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| crate::shell::is_image(p) && !crate::shell::is_video(p)).collect();
+        files.sort();
+        let (mut bad, mut ms) = (0, vec![]);
+        for (i, p) in files.iter().enumerate() {
+            let t = std::time::Instant::now();
+            match decode(p) {
+                Ok(l) => {
+                    ms.push(t.elapsed().as_millis());
+                    if let Some(d) = dump.as_ref().filter(|_| i % 25 == 0 || files.len() < 25) {
+                        let name = format!("{}/{}_{}_{}.rgba", d, p.file_name().unwrap().to_string_lossy(), l.img.w, l.img.h);
+                        std::fs::write(name, &l.img.px).unwrap();
+                    }
+                }
+                Err(e) => (bad += 1, println!("BAD {} {e}", p.display())).1,
+            }
+        }
+        ms.sort();
+        println!("{} files, {bad} bad, median {} ms, slowest {} ms", files.len(), ms[ms.len() / 2], ms[ms.len() - 1]);
+        assert_eq!(bad, 0);
     }
 
     #[test]

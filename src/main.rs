@@ -1207,10 +1207,7 @@ impl App {
 
     /// The selection snapped to whole pixels.
     fn sel_r(&self) -> Option<R> {
-        let (s, (w, h)) = (self.sel?, self.size());
-        let (x0, y0) = (s[0].round().clamp(0., w - 1.), s[1].round().clamp(0., h - 1.));
-        let (x1, y1) = (s[2].round().clamp(x0 + 1., w), s[3].round().clamp(y0 + 1., h));
-        Some(R { x: x0 as u32, y: y0 as u32, w: (x1 - x0) as u32, h: (y1 - y0) as u32 })
+        Some(snap(self.sel?, self.size()))
     }
 
     fn save(&mut self, to: Option<PathBuf>) {
@@ -3184,6 +3181,12 @@ fn shift_by(s: Sel, (x, y): (f64, f64), (w, h): (f64, f64)) -> Sel {
     [s[0] + dx, s[1] + dy, s[2] + dx, s[3] + dy]
 }
 
+/// Rounds the size and not both ends, so a 1:1 selection stays square.
+fn snap(s: Sel, (w, h): (f64, f64)) -> R {
+    let (sw, sh) = ((s[2] - s[0]).round().clamp(1., w), (s[3] - s[1]).round().clamp(1., h));
+    R { x: s[0].round().clamp(0., w - sw) as u32, y: s[1].round().clamp(0., h - sh) as u32, w: sw as u32, h: sh as u32 }
+}
+
 /// Selection from a fixed corner to the cursor, kept inside the picture and in shape.
 fn stretch(a: (f64, f64), p: (f64, f64), ratio: Option<f64>, (w, h): (f64, f64)) -> Sel {
     let p = (p.0.clamp(0., w), p.1.clamp(0., h));
@@ -3679,6 +3682,11 @@ mod tests {
     #[test]
     fn selection_stays_inside_and_in_shape() {
         let size = (100., 60.);
+        for x in 0..40 {
+            let at = x as f64 * 0.37;
+            let r = snap([at, 3.2, at + 20.3, 23.5], size);
+            assert!(r.w == r.h && r.x + r.w <= 100 && r.y + r.h <= 60);
+        }
         assert_eq!(stretch((10., 10.), (50., 30.), None, size), [10., 10., 50., 30.]);
         assert_eq!(stretch((50., 30.), (-20., 90.), None, size), [0., 30., 50., 60.]);
         for p in [(95., 55.), (0., 0.), (99., 1.), (5., 59.)] {
