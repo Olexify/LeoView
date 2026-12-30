@@ -66,6 +66,7 @@ const T_VIDEO: usize = 5;
 const T_SLIDE: usize = 6;
 /// Repeats while music plays: its time line moves on.
 const T_SONG: usize = 7;
+const T_RULER: usize = 8;
 
 // ---------------------------------------------------------------- documents
 
@@ -408,7 +409,7 @@ const HELP: &[(&str, &str)] = &[
     ("T  /  I", "Keep the ribbon up / photo info"),
     ("Right-click a bar", "How the bars appear and leave"),
     ("Space on a video or song", "Play / pause, Esc stops it"),
-    ("Left / Right while it plays", "Jump 5 s, Shift 30 s. Paused: previous / next"),
+    ("Shift / Ctrl+Left, Right", "Jump 5 s / 10 s in a video, both 30 s"),
     ("Up / Down, wheel,  M", "Volume, mute"),
     ("[  /  ]     ,  /  .     L", "Speed, one frame back / on, repeat"),
     ("Ctrl+C  /  Ctrl+S in a video", "Copy / save this frame"),
@@ -421,9 +422,9 @@ const HELP: &[(&str, &str)] = &[
 const SPEEDS: [f64; 8] = [0.25, 0.5, 0.75, 1., 1.25, 1.5, 2., 3.];
 /// The buttons under a playing video; after them come the time line and the volume line.
 const DECK: [(Cmd, &str); 6] = [
-    (Cmd::Prev, "Previous file   PgUp"),
+    (Cmd::Prev, "Previous file   Left"),
     (Cmd::Play, "Play / pause   Space"),
-    (Cmd::Next, "Next file   PgDn"),
+    (Cmd::Next, "Next file   Right"),
     (Cmd::Mute, "Mute   M"),
     (Cmd::Speed(1), "Speed   [  ]"),
     (Cmd::Full, "Full screen   F"),
@@ -433,6 +434,14 @@ const SOUND: usize = 7;
 /// The speed ruler above the video controls, and the upright volume line at the right edge.
 const RATE: usize = 8;
 const LOUD: usize = 9;
+/// The round buttons at the sides of a video: ten seconds back, ten on.
+const BACK: usize = 10;
+const ON: usize = 11;
+
+/// Parts over a video that come and go on their own: `App::parts`.
+const LOUDNESS: usize = 0;
+const SIDES: usize = 1;
+const RULER: usize = 2;
 
 const BACKDROPS: [(&str, u32); 5] =
     [("Checkerboard", 0), ("Black", 0), ("White", 0xFFFFFF), ("Grey", 0x808080), ("Magenta", 0xFF00FF)];
@@ -443,7 +452,7 @@ const BACKDROPS: [(&str, u32); 5] =
 enum Hit {
     Picture,
     Tool(usize),
-    /// A place on the video controls: `DECK`, `TIME`, `SOUND`, `RATE` or `LOUD`.
+    /// A place on the video controls: `DECK`, `TIME`, `SOUND`, `RATE`, `LOUD`, `BACK` or `ON`.
     Deck(usize),
     Chip(usize),
     Slider(usize),
@@ -583,9 +592,10 @@ struct App {
     volume: i32,
     mute: bool,
     speed: f64,
-    /// The mouse is near the right edge of a video, and how far the volume line there has faded in.
-    loud: bool,
-    loud_fade: f32,
+    /// The volume line, the side buttons, the speed ruler: is each wanted, and how far has it faded in.
+    parts: [(bool, f32); 3],
+    /// The mouse is on the speed number or its ruler; the ruler itself may lag behind.
+    near_rate: bool,
     repeat: bool,
     todo: Vec<Todo>,
     dirty: bool,
@@ -749,10 +759,12 @@ impl App {
         if self.target.as_ref() != Some(&p) {
             self.error = None; // it belongs to the file we are leaving
             // From a playing video to the next it keeps playing; from a paused one, or to a picture, it just shows.
-            let on = self.playing && !self.paused() && shell::plays(&p);
+            let (was, on) = (self.playing, self.playing && !self.paused() && shell::plays(&p));
             self.stop();
             if on {
                 self.start(p.clone());
+            } else if was {
+                player::rest();
             }
         }
         self.target = Some(p);
@@ -1054,7 +1066,7 @@ impl App {
         self.animating() || self.rolling()
     }
     fn animating(&self) -> bool {
-        self.glide.is_some() || self.loud_fade != self.loud as u8 as f32 || self.fade != self.tools as u8 as f32 || self.edge_scroll() != (0., 0.)
+        self.glide.is_some() || self.parts.iter().any(|p| p.1 != p.0 as u8 as f32) || self.fade != self.tools as u8 as f32 || self.edge_scroll() != (0., 0.)
     }
     fn rolling(&self) -> bool {
         self.player.as_ref().is_some_and(|v| v.rolling()) && !unsafe { IsIconic(self.hwnd) }.as_bool()
@@ -1130,7 +1142,9 @@ impl App {
             }
         }
         let step = dt as f32 / 0.12;
-        self.loud_fade = if self.loud { (self.loud_fade + step).min(1.) } else { (self.loud_fade - step).max(0.) };
+        for (on, at) in &mut self.parts {
+            *at = if *on { (*at + step).min(1.) } else { (*at - step).max(0.) };
+        }
         self.fade = if self.tools { (self.fade + step).min(1.) } else { (self.fade - step).max(0.) };
         let v = self.edge_scroll();
         if v != (0., 0.) {
@@ -1771,6 +1785,11 @@ impl App {
                     self.target.as_ref().map(|p| self.left_at.remove(p)); // not back to the broken spot
                     if began {
                         self.say_for("It broke off here. Space starts it again", 4000);
+                    } else if let Some(p) = self.target.clone().filter(|_| self.speed != 1.) {
+                        // Now and then Windows refuses the speed, not the file (MF_E_UNSUPPORTED_RATE).
+                        trace(&format!("again at 1x, not {}x", self.speed));
+                        self.speed = 1.;
+                        self.start(p);
                     } else if let Some(p) = &self.target {
                         trace("video opened elsewhere");
                         let music = shell::is_music(p);
@@ -1854,8 +1873,28 @@ impl App {
         let r = rc(self.c.w - w - self.px(12), self.px(16) + (room - h) / 2, w, h);
         (r, rc(r.x + (w - self.px(4)) / 2, r.y + self.px(38), self.px(4), h - self.px(56)))
     }
-    fn show_loud(&mut self, on: bool) {
-        if on != std::mem::replace(&mut self.loud, on) {
+    /// The side buttons, left and right. Empty when there is no room.
+    fn sides(&self) -> [Rc; 2] {
+        let (room, k) = (self.deck().0.y - self.px(32), self.px(60));
+        if self.player.is_none() || room < k + self.px(20) || self.c.w < self.px(400) {
+            return Default::default();
+        }
+        // Right of the right one the volume line has its place.
+        let (y, edge) = (self.px(16) + (room - k) / 2, self.px(72));
+        [rc(edge, y, k, k), rc(self.c.w - edge - k, y, k, k)]
+    }
+    /// The ruler comes with the speed number and leaves shortly after the mouse did: time enough to walk over to it.
+    fn reach_rate(&mut self, near: bool) {
+        if near != std::mem::replace(&mut self.near_rate, near) {
+            if near {
+                self.show_part(RULER, true);
+            } else {
+                unsafe { SetTimer(Some(self.hwnd), T_RULER, 400, None) };
+            }
+        }
+    }
+    fn show_part(&mut self, part: usize, on: bool) {
+        if on != std::mem::replace(&mut self.parts[part].0, on) {
             self.last_tick = Instant::now();
             self.dirty = true;
             shell::post(&WINDOW, WM_NULL); // the main loop draws the fade
@@ -1912,10 +1951,6 @@ impl App {
             let k = self.px(if on == Hit::Deck(i) { 14 } else { 10 });
             self.c.round(rc(b.x + full - k / 2, b.y + (b.h - k) / 2, k, k), k as f32, GOLD, 1., 0.);
         }
-        let ruler = self.ruler();
-        if ruler.w > 0 {
-            self.paint_ruler(ruler, on == Hit::Deck(RATE) || matches!(self.drag, Drag::Rate { .. }));
-        }
         let Hit::Deck(i @ 0..=SOUND) = on else { return };
         let (tip, x) = if i == TIME {
             let b = place[TIME];
@@ -1927,11 +1962,36 @@ impl App {
             (DECK[i].1.to_string(), place[i].mid().0)
         };
         // Over the ruler, not on it.
-        let above = (x - ruler.mid().0).abs() < ruler.w / 2 + self.px(60);
-        self.tip(&tip, x, if ruler.w > 0 && above { ruler.y } else { r.y });
+        let ruler = self.ruler();
+        let above = self.parts[RULER].0 && (x - ruler.mid().0).abs() < ruler.w / 2 + self.px(60);
+        self.tip(&tip, x, if above { ruler.y } else { r.y });
     }
 
-    fn paint_ruler(&mut self, r: Rc, lit: bool) {
+    /// Draws a part that fades, over what is there already.
+    fn paint_part(&mut self, part: usize, r: Rc, draw: impl FnOnce(&mut Self)) {
+        let seen = self.parts[part].1;
+        if seen == 0. || r.w == 0 {
+            return;
+        }
+        let under = (seen < 1.).then(|| self.c.rows(r).to_vec());
+        draw(self);
+        if let Some(u) = under {
+            let a = 256 - (seen * 256.) as u32;
+            self.c.rows(r).iter_mut().zip(u).for_each(|(p, u)| *p = mix(*p, u, a));
+        }
+    }
+
+    fn paint_side(&mut self, i: usize, r: Rc) {
+        self.c.panel(r, r.w as f32);
+        if self.over == Hit::Deck(BACK + i) {
+            self.c.round(r.grow(-self.px(2)), r.w as f32, HOVER, 1., 0.);
+        }
+        self.c.text(["\u{E76B}", "\u{E76C}"][i], rc(r.x, r.y + self.px(8), r.w, self.px(24)), Font::Glyph, GOLD, 1);
+        self.c.text("10 s", rc(r.x, r.y + self.px(32), r.w, self.px(18)), Font::Small, TEXT, 1);
+    }
+
+    fn paint_ruler(&mut self, r: Rc) {
+        let lit = self.over == Hit::Deck(RATE) || matches!(self.drag, Drag::Rate { .. });
         self.c.panel(r, 12. * self.s);
         let (mid, step, half) = (r.x + r.w / 2, self.px(10), r.w / 2 - self.px(10));
         let (thin, foot) = (self.px(1).max(1), r.y + r.h - self.px(8));
@@ -1951,10 +2011,6 @@ impl App {
 
     fn paint_loud(&mut self) {
         let ((r, b), v) = (self.louder(), self.loudness());
-        if r.w == 0 {
-            return;
-        }
-        let under = (self.loud_fade < 1.).then(|| self.c.rows(r).to_vec());
         self.c.panel(r, 12. * self.s);
         self.c.text(&format!("{}", (v * 100.).round()), rc(r.x, r.y + self.px(6), r.w, self.px(22)), Font::Small, if v == 0. { MUTED } else { TEXT }, 1);
         let (rad, full) = (b.w as f32, (b.h as f64 * v).round() as i32);
@@ -1962,10 +2018,6 @@ impl App {
         self.c.round(b, rad, 0xFFFFFF, 0.2, 0.);
         self.c.round(rc(b.x, b.y + b.h - full, b.w, full), rad, GOLD, 1., 0.);
         self.c.round(rc(b.x + (b.w - k) / 2, b.y + b.h - full - k / 2, k, k), k as f32, GOLD, 1., 0.);
-        if let Some(u) = under {
-            let a = 256 - (self.loud_fade * 256.) as u32;
-            self.c.rows(r).iter_mut().zip(u).for_each(|(p, u)| *p = mix(*p, u, a));
-        }
     }
 
     fn deleted(&mut self, p: &Path, forever: bool) {
@@ -2066,9 +2118,9 @@ impl App {
             VK_MEDIA_PLAY_PAUSE if on => Some(Cmd::Play),
             VK_MEDIA_PREV_TRACK if on => Some(Cmd::Prev),
             VK_MEDIA_NEXT_TRACK if on => Some(Cmd::Next),
+            // Alone they go to the previous / next file, as on a picture.
+            VK_LEFT | VK_RIGHT if on && (shift || ctrl) => Some(Cmd::Seek(arrow.0 as i32 * if !ctrl { 5 } else if !shift { 10 } else { 30 })),
             _ if ctrl || !on => None,
-            VK_LEFT | VK_RIGHT if !shift && self.paused() => None, // previous / next file, as on a picture
-            VK_LEFT | VK_RIGHT => Some(Cmd::Seek(arrow.0 as i32 * if shift { 30 } else { 5 })),
             VK_UP | VK_ADD | VK_OEM_PLUS => Some(Cmd::Volume(5)),
             VK_DOWN | VK_SUBTRACT | VK_OEM_MINUS => Some(Cmd::Volume(-5)),
             VK_HOME => Some(Cmd::Seek(i32::MIN)),
@@ -2153,6 +2205,10 @@ impl App {
         let walk = matches!(c, Cmd::Prev | Cmd::Next);
         if repeat && !(matches!(c, Cmd::ZoomIn | Cmd::ZoomOut | Cmd::Seek(_) | Cmd::Volume(_) | Cmd::Step(_)) || walk && (self.shown() || self.error.is_some())) {
             return true;
+        }
+        if repeat && walk && self.playing {
+            self.stop(); // leafing: no player for each video on the way
+            player::rest();
         }
         self.run(c);
         true
@@ -2263,10 +2319,13 @@ impl App {
                 return i.or_else(|| chips.iter().position(|r| r.has(p)).map(Hit::Ratio)).unwrap_or(Hit::Dead);
             }
         }
-        if self.loud && self.louder().0.has(p) {
+        if self.parts[LOUDNESS].0 && self.louder().0.has(p) {
             return Hit::Deck(LOUD);
         }
-        if self.up(TOOLBAR) && self.ruler().has(p) {
+        if let Some(i) = self.sides().iter().position(|r| self.parts[SIDES].0 && r.has(p)) {
+            return Hit::Deck(BACK + i);
+        }
+        if self.parts[RULER].0 && self.ruler().has(p) {
             return Hit::Deck(RATE);
         }
         if self.player.is_some() && self.up(TOOLBAR) && self.deck().0.has(p) {
@@ -2393,7 +2452,7 @@ impl App {
         let (floor, mut top) = (self.floor(), self.floor() - if self.bars[ZONE] == 1 { self.c.h / 3 } else { self.px(48) });
         if self.tools && self.floats(TOOLBAR) {
             let ruler = self.ruler();
-            top = top.min(if ruler.w > 0 { ruler.y } else { self.tools_layout().0.y } - self.px(24));
+            top = top.min(if ruler.w > 0 && self.parts[RULER].0 { ruler.y } else { self.tools_layout().0.y } - self.px(24));
         }
         if self.tools && self.floats(RIBBON) {
             top = top.min(self.strip_panel().y - self.px(24));
@@ -2401,8 +2460,12 @@ impl App {
         let free = self.menu.is_none() && self.sel.is_none() && !self.blank();
         self.reveal(self.choosing() || free && (top..floor).contains(&p.1));
         let edge = self.louder().0;
-        self.show_loud(free && self.bars[TOOLBAR] != 3 && edge.w > 0 && p.0 >= edge.x - self.px(40) && p.1 < edge.y + edge.h + self.px(40));
+        let free = free && self.bars[TOOLBAR] != 3;
+        self.show_part(LOUDNESS, free && edge.w > 0 && p.0 >= edge.x - self.px(40) && p.1 < edge.y + edge.h + self.px(40));
+        let ([l, r], reach) = (self.sides(), self.px(60));
+        self.show_part(SIDES, free && l.w > 0 && p.1 < self.deck().0.y && !(l.x + l.w + reach..r.x - reach).contains(&p.0));
         let over = self.hit(p);
+        self.reach_rate(matches!(over, Hit::Deck(RATE | 4)));
         self.dirty |= over != self.over || over == Hit::Deck(TIME);
         self.over = over;
     }
@@ -2535,6 +2598,8 @@ impl App {
             Drag::Rate { moved: false, .. } => self.rate(1.),
             Drag::Press(hit) if hit == self.hit(p) => match hit {
                 Hit::Tool(i) => self.run(TOOLS[i].0),
+                Hit::Deck(BACK) => self.run(Cmd::Seek(-10)),
+                Hit::Deck(ON) => self.run(Cmd::Seek(10)),
                 Hit::Deck(i) => self.run(DECK[i].0),
                 Hit::Chip(i) => self.run(Cmd::Preset(i)),
                 Hit::Thumb(i) => self.jump(i),
@@ -2780,7 +2845,9 @@ impl App {
         let screen = self.screen();
         if let Some(r) = screen {
             let w = self.c.w;
-            self.c.px().fill(0);
+            for b in [rc(0, 0, w, r.y), rc(0, r.y + r.h, w, self.c.h), rc(0, r.y, r.x, r.h), rc(r.x + r.w, r.y, w, r.h)] {
+                self.c.fill(b, 0, 1.);
+            }
             let _ = self.player.as_mut().unwrap().draw(r, w, self.c.px());
         } else {
             self.render();
@@ -2822,8 +2889,10 @@ impl App {
                 self.c.rows(r).iter_mut().zip(u).for_each(|(p, u)| *p = mix(*p, u, a));
             }
         }
-        if self.loud_fade > 0. {
-            self.paint_loud();
+        self.paint_part(LOUDNESS, self.louder().0, |a| a.paint_loud());
+        self.paint_part(RULER, self.ruler(), |a| a.paint_ruler(a.ruler()));
+        for (i, r) in self.sides().into_iter().enumerate() {
+            self.paint_part(SIDES, r, |a| a.paint_side(i, r));
         }
         if self.doc.is_none() && screen.is_none() {
             self.paint_empty();
@@ -3240,7 +3309,9 @@ impl App {
             }
             WM_MOUSELEAVE => {
                 self.tracking = false;
-                self.show_loud(false);
+                self.show_part(LOUDNESS, false);
+                self.show_part(SIDES, false);
+                self.reach_rate(false);
                 if !self.choosing() {
                     self.reveal(false);
                 }
@@ -3284,6 +3355,10 @@ impl App {
                         (self.toast, self.delete_ready, self.leaving, self.dirty) = (None, None, false, true);
                     } else if id == T_SLIDE {
                         if self.files.len() < 2 { self.end_slides() } else if self.slides { self.go(1) }
+                    } else if id == T_RULER {
+                        if !self.near_rate {
+                            self.show_part(RULER, false);
+                        }
                     } else if id == T_HIDE {
                         if !self.near && self.tools {
                             self.raise(false);
@@ -3291,7 +3366,8 @@ impl App {
                     } else if self.drag == Drag::None {
                         // The mouse rests: a running video gets the whole window, full screen loses the pointer too.
                         if self.menu.is_none() && self.over == Hit::Picture && self.player.as_ref().is_some_and(|v| !v.paused()) {
-                            self.show_loud(false);
+                            self.show_part(LOUDNESS, false);
+                            self.show_part(SIDES, false);
                             if self.tools {
                                 self.raise(false);
                             }
@@ -3777,8 +3853,8 @@ fn main() {
             volume: set.volume,
             mute: false,
             speed: 1.,
-            loud: false,
-            loud_fade: 0.,
+            parts: [(false, 0.); 3],
+            near_rate: false,
             repeat: false,
             todo: vec![],
             dirty: false,

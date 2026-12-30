@@ -72,6 +72,14 @@ pub struct Player {
 // SAFETY: the engine is free-threaded and the device is set to multithread-protected; one thread owns the struct at a time.
 unsafe impl Send for Player {}
 
+/// The graphics card's side of the last video, kept for the next one.
+static CARD: Mutex<Option<ID3D11Device>> = Mutex::new(None);
+
+/// No video follows: give its 100 MB back, away from the window's thread.
+pub fn rest() {
+    std::thread::spawn(|| CARD.lock().unwrap_or_else(|e| e.into_inner()).take());
+}
+
 /// Opens and starts `p` on a thread of its own: slow drives and graphics drivers never hold the window up.
 pub fn open(p: PathBuf, music: bool, id: u64, sound: f64, window: &'static AtomicIsize, msg: u32) {
     std::thread::spawn(move || {
@@ -103,11 +111,20 @@ impl Player {
             let set = set.unwrap();
             let (mut device, mut gpu) = (None, None);
             if !music {
-                let mut make = |kind, flags| D3D11CreateDevice(None, kind, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut gpu));
-                make(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
-                    .or_else(|_| make(D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT))?;
+                // Making one takes 40 ms, so the next video gets the same one, unless the driver dropped it.
+                let mut card = CARD.lock().unwrap_or_else(|e| e.into_inner());
+                device = card.take().filter(|d| d.GetDeviceRemovedReason().is_ok());
+                if let Some(d) = &device {
+                    gpu = Some(d.GetImmediateContext()?);
+                } else {
+                    let mut make = |kind, flags| D3D11CreateDevice(None, kind, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut gpu));
+                    make(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+                        .or_else(|_| make(D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT))?;
+                    let _ = device.as_ref().unwrap().cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+                }
+                card.clone_from(&device);
+                drop(card);
                 let device = device.as_ref().unwrap();
-                let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
                 let (mut token, mut share) = (0, None);
                 MFCreateDXGIDeviceManager(&mut token, &mut share)?;
                 let share = share.unwrap();
@@ -190,6 +207,7 @@ impl Player {
         }
     }
     pub fn seeked(&mut self) {
+        crate::trace("sought");
         self.asked = Instant::now();
         if let Some(t) = self.next.take() {
             self.seek(t);

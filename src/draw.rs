@@ -95,9 +95,11 @@ impl Canvas {
     pub fn fill(&mut self, r: Rc, color: u32, a: f32) {
         let (w, r) = (self.w as usize, r.and(rc(0, 0, self.w, self.h)));
         let a = (a * 256.) as u32;
+        let px = self.px();
         for y in r.y..r.y + r.h {
             let i = y as usize * w;
-            self.px()[i + r.x as usize..i + (r.x + r.w) as usize].iter_mut().for_each(|p| *p = mix(*p, color, a));
+            let row = &mut px[i + r.x as usize..i + (r.x + r.w) as usize];
+            if a >= 256 { row.fill(color) } else { row.iter_mut().for_each(|p| *p = mix(*p, color, a)) }
         }
     }
 
