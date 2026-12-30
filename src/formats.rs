@@ -167,7 +167,11 @@ fn jp2_channels(data: &[u8]) -> u64 {
     for (i, w) in data.windows(4).enumerate() {
         match w {
             [0xFF, 0x4F, 0xFF, 0x51] => stored = num(i + 40, 2).max(stored),
-            b"pclr" => palette = true,
+            // Without a "cmap" every palette column becomes a channel. Box size 1: eight more bytes of size come first.
+            b"pclr" if i >= 4 => {
+                palette = true;
+                mapped = num(i + if num(i - 4, 4) == 1 { 14 } else { 6 }, 1).max(mapped);
+            }
             // Four bytes per channel. An unusual box size (0, 1) wraps round to "too many".
             b"cmap" if i >= 4 => mapped = (num(i - 4, 4).wrapping_sub(8) / 4).min(1 << 20).max(mapped),
             _ => {}
@@ -622,7 +626,12 @@ mod tests {
         j.resize(40, 0);
         j.extend([0x40, 0]);
         assert_eq!(jp2_channels(&j), 16384);
-        j.extend(b"pclr");
+        // No "cmap": the 200 columns count, also behind a long box header.
+        let short = [&j[..], &[0, 0, 0, 99], b"pclr", &[0, 1, 200]].concat();
+        assert_eq!(jp2_channels(&short), 16584);
+        let long = [&j[..], &[0, 0, 0, 1], b"pclr", &[0, 0, 0, 0, 0, 0, 0, 99, 0, 1, 200]].concat();
+        assert_eq!(jp2_channels(&long), 16584);
+        j.extend(b"\0\0\0\x0bpclr\0\x01\x03");
         j.extend((8 + 50000 * 4u32).to_be_bytes());
         j.extend(b"cmap");
         assert_eq!(jp2_channels(&j), 66384);
