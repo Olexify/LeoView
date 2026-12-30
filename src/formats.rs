@@ -145,7 +145,10 @@ fn jp2(data: &[u8]) -> Result<Loaded, String> {
     use hayro_jpeg2000::{ColorSpace, DecodeSettings, DecoderContext, Image};
     let i = Image::new(data, &DecodeSettings::default()).map_err(|_| BAD)?;
     let (w, h) = (i.width(), i.height());
-    check(w, h)?;
+    // The decoder holds four bytes per pixel and channel, all at once.
+    if check(w, h)? as u64 * 4 * jp2_channels(data) > MAX_BYTES {
+        return Err(BIG.into());
+    }
     let mut ctx = DecoderContext::default();
     let d = i.decode(&mut ctx).map_err(|_| BAD)?;
     let (ch, s) = (d.components().len(), d.data_u8().map_err(|_| BAD)?);
@@ -155,6 +158,22 @@ fn jp2(data: &[u8]) -> Result<Loaded, String> {
         _ => (false, None),
     };
     done(to_rgba(w, h, &s, ch, ink, icc)?, None, data, false)
+}
+
+/// Channels a JPEG 2000 file can grow to. The library does not tell, so every header that looks right counts and the biggest wins.
+fn jp2_channels(data: &[u8]) -> u64 {
+    let num = |at: usize, n: usize| data.get(at..at + n).map_or(0, |b| b.iter().fold(0, |n, b| n << 8 | *b as u64));
+    let (mut stored, mut mapped, mut palette) = (1, 0, false);
+    for (i, w) in data.windows(4).enumerate() {
+        match w {
+            [0xFF, 0x4F, 0xFF, 0x51] => stored = num(i + 40, 2).max(stored),
+            b"pclr" => palette = true,
+            // Four bytes per channel. An unusual box size (0, 1) wraps round to "too many".
+            b"cmap" if i >= 4 => mapped = (num(i - 4, 4).wrapping_sub(8) / 4).min(1 << 20).max(mapped),
+            _ => {}
+        }
+    }
+    if palette { stored + mapped } else { stored }
 }
 
 // ---------------------------------------------------------------- SVG
@@ -331,7 +350,7 @@ fn psd_merged(data: &[u8]) -> Option<Merged> {
     let clear = layers.num(long).is_some_and(|n| n > 0) && layers.num(2).is_some_and(|c| c >> 15 == 1);
     if !merged {
         // Saved without "Maximize compatibility": only the small preview is left.
-        let p = small.and_then(|s| img::decode_bytes(s, None).ok());
+        let p = small.filter(|s| s.starts_with(&[0xFF, 0xD8])).and_then(|s| img::decode_bytes(s, None).ok());
         return Some(p.map(|l| (Img::clone(&l.img), exif)).ok_or("This Photoshop file was saved without its merged picture".into()));
     }
     let colours = match mode {
@@ -345,6 +364,9 @@ fn psd_merged(data: &[u8]) -> Option<Merged> {
         return None;
     }
     let row = (w * depth).div_ceil(8);
+    if (row * h * take) as u64 > MAX_BYTES {
+        return Some(Err(BIG.into()));
+    }
     let packing = r.num(2)?;
     let raw: Vec<u8> = match packing {
         0 => r.take(row * h * take)?.to_vec(),
@@ -398,7 +420,7 @@ fn psd_merged(data: &[u8]) -> Option<Merged> {
 /// PackBits: one row, always exactly `row` bytes long afterwards.
 fn unpack(mut src: &[u8], out: &mut Vec<u8>, row: usize) {
     let end = out.len() + row;
-    while let [n, rest @ ..] = src {
+    while let ([n, rest @ ..], true) = (src, out.len() < end) {
         src = rest;
         match *n as i8 {
             -128 => {}
@@ -440,7 +462,7 @@ fn icns(data: &[u8]) -> Result<Loaded, String> {
     let part = |k: &[u8]| parts.iter().find(|p| p.0 == k).map(|p| p.1);
     let planes = |body: &[u8], side: usize, n: usize| -> Vec<u8> {
         let (mut out, mut s) = (Vec::with_capacity(side * side * n), body);
-        while let [b, rest @ ..] = s {
+        while let ([b, rest @ ..], true) = (s, out.len() < side * side * n) {
             let k = *b as usize;
             if k < 128 {
                 let (a, b) = rest.split_at((k + 1).min(rest.len()));
@@ -586,6 +608,35 @@ mod tests {
         }
         let _ = to_wav(&[&f[..16], &[255; 60]].concat());
         assert!(to_wav(b"RIFF").is_none());
+    }
+
+    #[test]
+    fn small_files_cannot_ask_for_endless_memory() {
+        // 2 MB of "repeat 128 times" for a row of 10 bytes.
+        let mut out = vec![];
+        unpack(&[0x81, 7].repeat(1 << 20), &mut out, 10);
+        assert_eq!(out, [7; 10]);
+        assert!(out.capacity() < 1000);
+        // A codestream header with 16384 channels, and a palette that maps 50000.
+        let mut j = vec![0xFF, 0x4F, 0xFF, 0x51];
+        j.resize(40, 0);
+        j.extend([0x40, 0]);
+        assert_eq!(jp2_channels(&j), 16384);
+        j.extend(b"pclr");
+        j.extend((8 + 50000 * 4u32).to_be_bytes());
+        j.extend(b"cmap");
+        assert_eq!(jp2_channels(&j), 66384);
+    }
+
+    #[test]
+    fn a_photoshop_preview_is_never_another_photoshop_file() {
+        // No merged picture, and the "preview" is a Photoshop file that opens on its own.
+        let inner = psd_file(3, 3, 4, false, 0, &[90; 4 * 4 * 3]);
+        assert!(psd(&inner).is_ok());
+        let res = |id: u16, b: &[u8]| [&b"8BIM"[..], &id.to_be_bytes(), &[0, 0], &(b.len() as u32).to_be_bytes(), b, &[0][..b.len() & 1]].concat();
+        let all = [res(1057, &[0; 6]), res(1036, &[&[0; 28][..], &inner].concat())].concat();
+        let f = [&b"8BPS\0\x01"[..], &[0; 6], &[0, 3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 8, 0, 3, 0, 0, 0, 0], &(all.len() as u32).to_be_bytes(), &all, &[0; 4]].concat();
+        assert_eq!(psd(&f).err().unwrap(), "This Photoshop file was saved without its merged picture");
     }
 
     #[test]
