@@ -5,21 +5,23 @@ use std::ffi::c_void;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows::Win32::Storage::EnhancedStorage::{PKEY_Music_AlbumTitle, PKEY_Music_Artist, PKEY_Title};
 use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
-use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToStringAlloc};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::UI::ColorSystem::GetICMProfileW;
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -28,11 +30,20 @@ use windows::core::{Interface, PCWSTR, PWSTR, w};
 pub const EXTS: &[&str] = &[
     "jpg", "jpeg", "jpe", "jfif", "png", "apng", "gif", "webp", "bmp", "dib", "ico", "tif", "tiff", "tga", "qoi", "pnm", "ppm", "pgm",
     "pbm", "hdr", "dds", "heic", "heif", "avif", "jxr", "wdp", "hdp", "dng", "cr2", "cr3", "nef", "nrw", "arw", "orf", "rw2", "raf",
-    "pef", "srw",
+    "pef", "srw", "jxl", "jp2", "j2k", "jpf", "jpx", "j2c", "psd", "psb", "svg", "svgz", "exr", "icns", "cur", "mpo", "pam", "hif", "heics",
+    "avifs", "3fr", "erf", "kdc", "dcr", "mrw", "x3f", "srf", "sr2", "rwl", "iiq", "gpr", "mef", "mos",
 ];
 
 /// Shown as a still in the folder until played. No "ts": in most folders that is source code.
 const VIDEOS: &[&str] = &["mp4", "mkv", "webm", "mov", "avi", "m4v", "wmv", "flv", "mpg", "mpeg", "m2ts", "3gp", "ogv"];
+
+/// Played with its cover on screen.
+const MUSIC: &[&str] = &["mp3", "m4a", "m4b", "aac", "adts", "flac", "wav", "wma", "ogg", "oga", "opus", "weba", "mka", "ac3", "ec3", "amr", "mp2", "mpa", "aif", "aiff", "aifc", "caf"];
+
+/// Everything we open, pictures first.
+fn known() -> impl Iterator<Item = &'static str> {
+    EXTS.iter().chain(VIDEOS).chain(MUSIC).copied()
+}
 
 /// A line of `types.txt`: what a file type looks like in Explorer and in the ribbon.
 pub struct Kind {
@@ -49,8 +60,13 @@ pub fn kind(ext: &str) -> Option<Kind> {
     Some(Kind { tag: w.next()?, color: u32::from_str_radix(w.next()?, 16).ok()?, icon: 100 + i * 2 })
 }
 
-pub fn is_video(p: &Path) -> bool {
-    VIDEOS.contains(&ext_of(p).as_str())
+pub fn is_music(p: &Path) -> bool {
+    MUSIC.contains(&ext_of(p).as_str())
+}
+
+/// Videos and music: a still or a cover on screen until it is started.
+pub fn plays(p: &Path) -> bool {
+    VIDEOS.contains(&ext_of(p).as_str()) || is_music(p)
 }
 
 pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
@@ -169,6 +185,8 @@ pub struct Photo {
     pub result: Result<Loaded, String>,
     /// Taken before reading, so a file changed since then is noticed.
     pub modified: Option<std::time::SystemTime>,
+    /// Music: its title, then artist and album. Empty for everything else.
+    pub song: Vec<String>,
 }
 
 pub fn modified(p: &Path) -> Option<std::time::SystemTime> {
@@ -177,16 +195,60 @@ pub fn modified(p: &Path) -> Option<std::time::SystemTime> {
 
 pub fn load_photo(p: &Path) -> Photo {
     let modified = modified(p);
-    let load = || if is_video(p) { Ok(still(p)) } else { img::decode(p) };
+    let load = || if plays(p) { Ok(still(p)) } else { img::decode(p) };
     let result = std::panic::catch_unwind(load).unwrap_or_else(|_| Err("The file looks damaged or cut off".into()));
-    Photo { result, modified }
+    Photo { result, modified, song: if is_music(p) { song(p) } else { vec![] } }
 }
 
-/// The frame Explorer shows for a video, or a dark one when Windows cannot read the format.
+/// The frame Explorer shows for a video, the cover of a song; without one a dark picture or a note.
 fn still(p: &Path) -> Loaded {
     let dark = || Img { w: 1280, h: 720, px: [24, 25, 28, 255].repeat(1280 * 720), alpha: false };
-    let img = shell_image(p, 1280, SIIGBF_THUMBNAILONLY).unwrap_or_else(dark);
+    let img = shell_image(p, 1280, SIIGBF_THUMBNAILONLY).unwrap_or_else(|| if is_music(p) { NOTE.clone() } else { dark() });
     Loaded { img: Arc::new(img), exif: None, bytes: std::fs::metadata(p).map_or(0, |m| m.len()), animated: false }
+}
+
+static NOTE: LazyLock<Img> = LazyLock::new(|| {
+    let l = crate::formats::decode(include_bytes!("../assets/note.svg")).and_then(Result::ok).expect("our own drawing");
+    let whole = (0., 0., l.img.w as f64, l.img.h as f64);
+    img::scale(&mut Default::default(), &l.img, whole, 800, 800, fast_image_resize::FilterType::Box)
+});
+
+/// What the file says about itself, read by Windows.
+fn song(p: &Path) -> Vec<String> {
+    let name = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let read = || unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let store: PropertiesSystem::IPropertyStore = PropertiesSystem::SHGetPropertyStoreFromParsingName(PCWSTR(wide(p).as_ptr()), None::<&IBindCtx>, PropertiesSystem::GPS_BESTEFFORT).ok()?;
+        let get = |key: &PROPERTYKEY| {
+            let v = store.GetValue(key).ok()?;
+            let s = PropVariantToStringAlloc(&v).ok()?;
+            let t = s.to_string().ok();
+            CoTaskMemFree(Some(s.0 as *const c_void));
+            t.map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+        };
+        let by: Vec<String> = [get(&PKEY_Music_Artist), get(&PKEY_Music_AlbumTitle)].into_iter().flatten().collect();
+        Some((get(&PKEY_Title), by.join("   ·   ")))
+    };
+    let (title, by) = read().unwrap_or_default();
+    [title.unwrap_or(name), by].into_iter().filter(|l| !l.is_empty()).collect()
+}
+
+/// The colour profile Windows has for the screen this window is on.
+pub fn screen_profile(m: HMONITOR) -> Option<Vec<u8>> {
+    if let Some(p) = std::env::var_os("LEOVIEW_ICC") {
+        return std::fs::read(p).ok(); // for tests
+    }
+    unsafe {
+        let mut i = MONITORINFOEXW::default();
+        i.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        GetMonitorInfoW(m, &mut i as *mut _ as *mut MONITORINFO).ok().ok()?;
+        let dc = CreateDCW(None, PCWSTR(i.szDevice.as_ptr()), None, None);
+        let (mut b, mut n) = ([0u16; 600], 600);
+        let ok = GetICMProfileW(dc, &mut n, Some(PWSTR(b.as_mut_ptr()))).as_bool();
+        let _ = DeleteDC(dc);
+        let len = b.iter().position(|c| *c == 0)?;
+        ok.then(|| std::fs::read(std::ffi::OsString::from_wide(&b[..len])).ok())?
+    }
 }
 
 // ---------------------------------------------------------------- codecs and thumbnails
@@ -243,7 +305,7 @@ pub const TH: u32 = 110;
 
 pub fn thumbnail(p: &Path) -> Option<Img> {
     // Many formats have no thumbnail in Explorer, but a picture we can read ourselves.
-    let own = || if is_video(p) { None } else { std::panic::catch_unwind(|| img::decode(p).ok()).ok()?.map(|l| Img::clone(&l.img)) };
+    let own = || if is_music(p) { Some(NOTE.clone()) } else if plays(p) { None } else { std::panic::catch_unwind(|| img::decode(p).ok()).ok()?.map(|l| Img::clone(&l.img)) };
     let src = shell_image(p, 256, SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY).or_else(own)?;
     let (w, h) = (src.w, src.h);
     let k = (w as f64 / TW as f64).min(h as f64 / TH as f64);
@@ -420,8 +482,8 @@ pub fn dropped(h: HDROP) -> Vec<PathBuf> {
 // ---------------------------------------------------------------- dialogs, bin, explorer
 
 pub fn open_dialog(hwnd: HWND) -> Option<PathBuf> {
-    let pat: Vec<String> = EXTS.iter().chain(VIDEOS).map(|e| format!("*.{e}")).collect();
-    let filter = wide(format!("Pictures and videos\0{}\0All files\0*.*\0", pat.join(";")));
+    let pat: Vec<String> = known().map(|e| format!("*.{e}")).collect();
+    let filter = wide(format!("Pictures, videos and music\0{}\0All files\0*.*\0", pat.join(";")));
     dialog(hwnd, &filter, None, false)
 }
 
@@ -661,9 +723,9 @@ pub fn register() -> bool {
         && set(&cap, "ApplicationName", "LeoView")
         && set(&cap, "ApplicationDescription", "Fast image and video viewer with instant crop and filters")
         && set(r"Software\RegisteredApplications", "LeoView", &cap);
-    for e in EXTS.iter().chain(VIDEOS) {
+    for e in known() {
         let Some(k) = kind(e) else { continue };
-        let (id, what) = (format!("LeoView.{e}"), if VIDEOS.contains(e) { "video" } else { "picture" });
+        let (id, what) = (format!("LeoView.{e}"), if VIDEOS.contains(&e) { "video" } else if MUSIC.contains(&e) { "music" } else { "picture" });
         let prog = format!(r"Software\Classes\{id}");
         ok &= set(&prog, "", &format!("{} {what}", k.tag))
             && set(&format!(r"{prog}\DefaultIcon"), "", &format!("\"{exe}\",-{}", k.icon))
@@ -688,7 +750,7 @@ pub fn unregister() {
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(wide(k).as_ptr()));
         }
         forget(r"Software\RegisteredApplications", "LeoView");
-        for e in EXTS.iter().chain(VIDEOS) {
+        for e in known() {
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(wide(format!(r"Software\Classes\LeoView.{e}")).as_ptr()));
             for id in ["LeoView.Image", &format!("LeoView.{e}")] {
                 forget(&format!(r"Software\Classes\.{e}\OpenWithProgids"), id);
@@ -721,7 +783,7 @@ mod tests {
 
     #[test]
     fn every_format_has_its_own_look() {
-        for e in EXTS.iter().chain(VIDEOS) {
+        for e in known() {
             assert!(kind(e).is_some_and(|k| k.tag.len() <= 4 && k.color > 0), "{e}");
         }
         assert_eq!((kind("jpg").unwrap().icon, kind("png").unwrap().icon), (100, 102));

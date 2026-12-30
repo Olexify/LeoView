@@ -1,4 +1,5 @@
 //! Pixels: decode, edit, filter, resample, encode. No window code here, so all of it is testable.
+use crate::formats;
 use fast_image_resize as fir;
 use image::{AnimationDecoder, ImageDecoder, ImageEncoder, ImageFormat};
 use rayon::prelude::*;
@@ -34,10 +35,23 @@ pub struct Loaded {
 
 pub fn decode(path: &Path) -> Result<Loaded, String> {
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    if RAW.contains(&crate::shell::ext_of(path).as_str()) {
+        // The camera's own full-size picture is there at once. Small ones only help if Windows has no RAW codec.
+        let own = formats::raw_preview(&data);
+        if own.as_ref().is_some_and(|l| l.img.w.max(l.img.h) >= 2400) {
+            return Ok(own.unwrap());
+        }
+        return crate::shell::wic_decode(&data).ok().filter(|l| own.as_ref().is_none_or(|o| o.img.w < l.img.w)).or(own).ok_or(NO_CODEC.into());
+    }
     let r = decode_bytes(&data, ImageFormat::from_path(path).ok());
-    // Windows' own codecs cover JXR, and camera RAW when its Store extension is installed.
+    // Windows' own codecs cover JXR.
     r.or_else(|e| crate::shell::wic_decode(&data).map_err(|_| e))
 }
+
+const RAW: &[&str] = &[
+    "dng", "cr2", "cr3", "nef", "nrw", "arw", "orf", "rw2", "raf", "pef", "srw", "3fr", "erf", "kdc", "dcr", "mrw", "x3f", "srf", "sr2",
+    "rwl", "iiq", "gpr", "mef", "mos",
+];
 
 const NO_CODEC: &str = "Windows has no codec for this format\nCamera RAW has an add-on in the Microsoft Store";
 
@@ -50,6 +64,13 @@ pub fn decode_bytes(data: &[u8], by_name: Option<ImageFormat>) -> Result<Loaded,
     // HEIC and AVIF by content, not by name: messengers and phones often call a HEIC photo .jpg.
     if data.get(4..8) == Some(b"ftyp") {
         return decode_heif(data);
+    }
+    if let Some(r) = formats::decode(data) {
+        return r;
+    }
+    // A plain TGA picture starts with the same bytes.
+    if data.starts_with(&[0, 0, 2, 0]) && data.len() > 22 && by_name != Some(ImageFormat::Tga) {
+        return decode_cursor(data);
     }
     let err = |e: image::ImageError| match e {
         image::ImageError::Unsupported(_) => NO_CODEC.to_string(),
@@ -69,12 +90,19 @@ pub fn decode_bytes(data: &[u8], by_name: Option<ImageFormat>) -> Result<Loaded,
     if dec.total_bytes().max(w as u64 * h as u64 * 4) > MAX_BYTES {
         return Err("The picture is too large".to_string());
     }
-    let icc = dec.icc_profile().ok().flatten();
+    let mut icc = dec.icc_profile().ok().flatten();
     let exif = dec.exif_metadata().ok().flatten();
     let code = dec.orientation().map(|o| o.to_exif()).unwrap_or(1);
-    let img = image::DynamicImage::from_decoder(dec).map_err(err)?.into_rgba8();
-    let (w, h) = img.dimensions();
-    let img = finish(Img::new(w, h, img.into_raw()), icc, code);
+    let img = image::DynamicImage::from_decoder(dec).map_err(err)?;
+    let mut img = if matches!(format, ImageFormat::Hdr | ImageFormat::OpenExr) {
+        formats::from_light(w, h, &img.into_rgba32f())
+    } else {
+        Img::new(w, h, img.into_rgba8().into_raw())
+    };
+    if format == ImageFormat::Png {
+        png_colours(&mut img, data, &mut icc);
+    }
+    let img = finish(img, icc, code);
     let animated = match format {
         ImageFormat::Gif => true,
         ImageFormat::WebP => image::codecs::webp::WebPDecoder::new(Cursor::new(data)).is_ok_and(|d| d.has_animation()),
@@ -85,7 +113,7 @@ pub fn decode_bytes(data: &[u8], by_name: Option<ImageFormat>) -> Result<Loaded,
 }
 
 /// Most memory one decoded picture may take.
-const MAX_BYTES: u64 = 4 << 30;
+pub const MAX_BYTES: u64 = 4 << 30;
 
 /// The biggest picture in an icon when it is a PNG: the crate and Windows both refuse those without transparency.
 fn ico_png(data: &[u8]) -> Option<&[u8]> {
@@ -94,6 +122,15 @@ fn ico_png(data: &[u8]) -> Option<&[u8]> {
     let e = data[6..].chunks_exact(16).take(n).max_by_key(|e| (side(e[0]) * side(e[1]), e[6]))?;
     let at = u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as usize;
     data.get(at..).filter(|d| d.starts_with(b"\x89PNG"))
+}
+
+/// A mouse pointer is an icon with the hot spot where an icon has its colour depth.
+fn decode_cursor(data: &[u8]) -> Result<Loaded, String> {
+    let mut d = data.to_vec();
+    d[2] = 1;
+    let n = d[4] as usize;
+    d[6..].chunks_exact_mut(16).take(n).for_each(|e| e[4..8].fill(0));
+    decode_bytes(&d, None)
 }
 
 /// Straight to RGBA, skipping the RGB->RGBA copy the generic path needs.
@@ -106,14 +143,15 @@ fn decode_jpeg(data: &[u8]) -> Option<Loaded> {
         .jpeg_set_out_colorspace(ColorSpace::RGBA);
     let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), opt);
     d.decode_headers().ok()?;
+    let inks = matches!(d.input_colorspace(), Some(ColorSpace::CMYK | ColorSpace::YCCK));
     // A tiny file can claim a huge size. The generic path refuses it with a proper message.
     if d.info().is_none_or(|i| i.width as u64 * i.height as u64 * 4 > MAX_BYTES) {
         return None;
     }
-    if matches!(d.input_colorspace(), Some(ColorSpace::CMYK | ColorSpace::YCCK)) {
-        return None;
+    if inks {
+        d.set_options(opt.jpeg_set_out_colorspace(ColorSpace::CMYK));
     }
-    let px = d.decode().ok()?;
+    let mut px = d.decode().ok()?;
     let info = d.info()?;
     let (w, h) = (info.width as u32, info.height as u32);
     if px.len() != w as usize * h as usize * 4 {
@@ -121,7 +159,12 @@ fn decode_jpeg(data: &[u8]) -> Option<Loaded> {
     }
     let exif = d.exif().cloned();
     let code = exif.as_deref().and_then(image::metadata::Orientation::from_exif_chunk).map_or(1, |o| o.to_exif());
-    let img = finish(Img { w, h, px, alpha: false }, d.icc_profile(), code);
+    let mut icc = d.icc_profile();
+    if inks {
+        px.par_iter_mut().for_each(|v| *v = 255 - *v); // print programs store "no ink"
+        px = formats::cmyk(w, h, px, icc.take()).px;
+    }
+    let img = finish(Img { w, h, px, alpha: false }, icc, code);
     Some(Loaded { img: Arc::new(img), exif, bytes: data.len() as u64, animated: false })
 }
 
@@ -135,7 +178,8 @@ fn decode_heif(data: &[u8]) -> Result<Loaded, String> {
     })?;
     let exif = heifer::read_metadata(data).ok().and_then(|m| m.exif);
     let img = Img::new(i.width, i.height, i.data);
-    Ok(Loaded { img: Arc::new(img), exif, bytes: data.len() as u64, animated: false })
+    let animated = heifer::read_sequence(data).ok().flatten().is_some_and(|s| s.frames.len() > 1);
+    Ok(Loaded { img: Arc::new(img), exif, bytes: data.len() as u64, animated })
 }
 
 pub fn finish(mut img: Img, icc: Option<Vec<u8>>, code: u8) -> Img {
@@ -145,46 +189,111 @@ pub fn finish(mut img: Img, icc: Option<Vec<u8>>, code: u8) -> Img {
     if code > 1 { orient(&img, code) } else { img }
 }
 
-/// Embedded profile -> sRGB (iPhone P3, Adobe RGB). ponytail: the monitor's own profile is ignored,
-/// add it as the destination profile if a wide-gamut screen looks oversaturated.
+/// Embedded profile -> sRGB (iPhone P3, Adobe RGB).
 fn to_srgb(img: &mut Img, icc: &[u8]) {
-    let has = |n: &[u8]| icc.windows(n.len()).any(|w| w == n);
-    if has(b"sRGB") || has(b"s\0R\0G\0B") {
+    // By far the most common profile, and nothing to do for it.
+    if icc.windows(17).any(|w| w == b"sRGB IEC61966-2.1") {
         return;
     }
     let Ok(p) = moxcms::ColorProfile::new_from_slice(icc) else { return };
+    // Printing inks are already turned into RGB here; their profile no longer fits.
+    if p.color_space == moxcms::DataColorSpace::Rgb {
+        recolour(img, &p, &moxcms::ColorProfile::new_srgb());
+    }
+}
+
+pub fn recolour(img: &mut Img, from: &moxcms::ColorProfile, to: &moxcms::ColorProfile) {
     let rgba = moxcms::Layout::Rgba;
-    let Ok(t) = p.create_transform_8bit(rgba, &moxcms::ColorProfile::new_srgb(), rgba, Default::default()) else { return };
+    let Ok(t) = from.create_transform_8bit(rgba, to, rgba, Default::default()) else { return };
     img.px.par_chunks_mut(img.w as usize * 4 * 16).for_each(|rows| {
         let src = rows.to_vec();
         let _ = t.transform(&src, rows);
     });
 }
 
+/// From our sRGB to what the screen needs. None: it is an sRGB screen, or its profile makes no sense.
+pub struct Screen(Arc<moxcms::Transform8BitExecutor>);
+
+impl Screen {
+    pub fn new(icc: &[u8]) -> Option<Screen> {
+        if icc.windows(17).any(|w| w == b"sRGB IEC61966-2.1") {
+            return None;
+        }
+        let p = moxcms::ColorProfile::new_from_slice(icc).ok().filter(|p| p.color_space == moxcms::DataColorSpace::Rgb)?;
+        let rgba = moxcms::Layout::Rgba;
+        moxcms::ColorProfile::new_srgb().create_transform_8bit(rgba, &p, rgba, Default::default()).ok().map(Screen)
+    }
+
+    /// Canvas pixels, 0xRRGGBB.
+    pub fn apply(&self, px: &mut [u32]) {
+        px.par_chunks_mut(1 << 14).for_each(|part| {
+            let src: Vec<u8> = part.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+            let mut out = src.clone();
+            if self.0.transform(&src, &mut out).is_ok() {
+                part.iter_mut().zip(out.chunks_exact(4)).for_each(|(p, o)| *p = crate::draw::rgb(o));
+            }
+        });
+    }
+}
+
+/// PNG can name its colours without a profile: by number (cICP), or only by its gamma.
+fn png_colours(img: &mut Img, data: &[u8], icc: &mut Option<Vec<u8>>) {
+    let (mut at, mut gamma, mut srgb) = (8, None, false);
+    while let Some(head) = data.get(at..at + 8) {
+        let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        let Some(body) = data.get(at + 8..).and_then(|d| d.get(..len)) else { break };
+        match &head[4..] {
+            b"cICP" if len == 4 => {
+                let (Ok(color_primaries), Ok(transfer_characteristics)) = (body[0].try_into(), body[1].try_into()) else { return };
+                let c = moxcms::CicpProfile { color_primaries, transfer_characteristics, matrix_coefficients: moxcms::MatrixCoefficients::Identity, full_range: true };
+                *icc = None; // this one counts more
+                return recolour(img, &moxcms::ColorProfile::new_from_cicp(c), &moxcms::ColorProfile::new_srgb());
+            }
+            b"gAMA" if len == 4 => gamma = Some(u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as f32 / 1e5),
+            b"sRGB" => srgb = true,
+            b"IDAT" => break,
+            _ => {}
+        }
+        at += len + 12;
+    }
+    // 1/2.2 is what everyone writes for sRGB.
+    if let Some(g) = gamma.filter(|g| icc.is_none() && !srgb && *g > 0.1 && *g < 10. && (g - 0.45455).abs() > 0.02) {
+        let map: Vec<u8> = (0..256).map(|v| formats::gamma((v as f32 / 255.).powf(1. / g))).collect();
+        img.px.par_chunks_exact_mut(4).for_each(|p| (0..3).for_each(|i| p[i] = map[p[i] as usize]));
+    }
+}
+
 /// All frames with their delay in ms. ponytail: kept in RAM and cut off at 1 GB; stream them if long GIFs matter.
 pub fn decode_frames(path: &Path) -> Vec<(Arc<Img>, u32)> {
     let Ok(data) = std::fs::read(path) else { return vec![] };
     let cur = Cursor::new(&data[..]);
+    if data.get(4..8) == Some(b"ftyp") {
+        let (Ok(Some(info)), Ok(frames)) = (heifer::read_sequence(&data), heifer::decode_sequence(&data)) else { return vec![] };
+        let ms = info.frames.iter().map(|f| (f.duration * 1000.).round() as u32);
+        return within_reason(frames.map_while(Result::ok).zip(ms).map(|(i, ms)| (Img::new(i.width, i.height, i.to_rgba8()), ms)));
+    }
     let frames = match image::guess_format(&data) {
         Ok(ImageFormat::Gif) => image::codecs::gif::GifDecoder::new(cur).map(|d| d.into_frames()),
         Ok(ImageFormat::WebP) => image::codecs::webp::WebPDecoder::new(cur).map(|d| d.into_frames()),
         Ok(ImageFormat::Png) => image::codecs::png::PngDecoder::new(cur).and_then(|d| d.apng()).map(|d| d.into_frames()),
-        _ => return vec![],
+        _ => return within_reason(formats::jxl_frames(&data)),
     };
-    let (mut out, mut used) = (vec![], 0usize);
-    for f in frames.into_iter().flatten().map_while(Result::ok) {
+    within_reason(frames.into_iter().flatten().map_while(Result::ok).map(|f| {
         let (n, d) = f.delay().numer_denom_ms();
-        let ms = n / d.max(1);
         let b = f.into_buffer();
         let (w, h) = b.dimensions();
-        used += b.len();
-        if used > 1 << 30 {
-            break;
-        }
-        // Browsers play "0 ms" GIF frames at 100 ms; do the same.
-        out.push((Arc::new(Img::new(w, h, b.into_raw())), if ms < 20 { 100 } else { ms }));
-    }
-    out
+        (Img::new(w, h, b.into_raw()), n / d.max(1))
+    }))
+}
+
+fn within_reason(frames: impl Iterator<Item = (Img, u32)>) -> Vec<(Arc<Img>, u32)> {
+    let mut used = 0;
+    let fits = frames.take_while(|(i, _)| {
+        used += i.px.len();
+        used <= 1 << 30
+    });
+    // Browsers play "0 ms" GIF frames at 100 ms; do the same.
+    fits.map(|(i, ms)| (Arc::new(i), if ms < 20 { 100 } else { ms })).collect()
 }
 
 // ---------------------------------------------------------------- geometry edits
@@ -569,7 +678,7 @@ pub fn encode(img: &Img, ext: &str, exif: Option<&[u8]>) -> Result<Vec<u8>, Stri
 /// Keep the photo's format when we can write it, otherwise JPEG (or PNG when there is transparency).
 pub fn save_ext(src: &str, alpha: bool) -> &'static str {
     match src.to_ascii_lowercase().as_str() {
-        "png" | "gif" | "ico" | "apng" | "tga" | "qoi" | "dds" => "png",
+        "png" | "gif" | "ico" | "cur" | "icns" | "apng" | "tga" | "qoi" | "dds" | "svg" | "svgz" => "png",
         "webp" => "webp",
         "bmp" | "dib" if !alpha => "bmp",
         "tif" | "tiff" => "tif",
@@ -696,6 +805,16 @@ mod tests {
         let k = ((y * i.w + x) * 4) as usize;
         [i.px[k], i.px[k + 1]]
     }
+    #[test]
+    fn a_wide_screen_gets_its_own_numbers() {
+        let s = Screen::new(&moxcms::ColorProfile::new_display_p3().encode().unwrap()).unwrap();
+        let mut px = vec![0xFF0000, 0xFFFFFF, 0, 0x808080];
+        s.apply(&mut px);
+        let near = |p: u32, want: [i32; 3]| [16, 8, 0].iter().zip(want).all(|(b, w)| ((p >> b & 255) as i32 - w).abs() <= 2);
+        assert!(near(px[0], [234, 51, 35]) && near(px[1], [255; 3]) && near(px[2], [0; 3]) && near(px[3], [128; 3]), "{px:x?}");
+        assert!(Screen::new(b"not a profile").is_none());
+    }
+
     fn preset(name: &str) -> Adjust {
         PRESETS.iter().find(|p| p.0 == name).unwrap().1
     }
@@ -848,6 +967,18 @@ mod tests {
     }
 
     #[test]
+    fn a_tga_is_not_taken_for_a_mouse_pointer() {
+        let mut f = Cursor::new(vec![]);
+        image::RgbImage::from_pixel(9, 5, image::Rgb([200, 40, 10])).write_to(&mut f, ImageFormat::Tga).unwrap();
+        let mut plain = vec![0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 5, 0, 24, 0];
+        plain.extend([10, 40, 200].repeat(45));
+        for d in [f.into_inner(), plain] {
+            let i = decode_bytes(&d, Some(ImageFormat::Tga)).unwrap().img;
+            assert_eq!((i.w, i.h, &i.px[..4]), (9, 5, &[200, 40, 10, 255][..]));
+        }
+    }
+
+    #[test]
     fn a_heic_named_jpg_opens() {
         let l = decode_bytes(include_bytes!("testdata/small.heic"), Some(ImageFormat::Jpeg)).unwrap();
         assert_eq!((l.img.w, l.img.h), (210, 130));
@@ -873,7 +1004,7 @@ mod tests {
     #[ignore]
     fn whole_folder() {
         let (dir, dump) = (std::env::var("LEO_DIR").unwrap(), std::env::var("LEO_DUMP").ok());
-        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| crate::shell::is_image(p) && !crate::shell::is_video(p)).collect();
+        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| crate::shell::is_image(p) && !crate::shell::plays(p)).collect();
         files.sort();
         let (mut bad, mut ms) = (0, vec![]);
         for (i, p) in files.iter().enumerate() {
@@ -881,6 +1012,9 @@ mod tests {
             match decode(p) {
                 Ok(l) => {
                     ms.push(t.elapsed().as_millis());
+                    if l.animated {
+                        println!("{} frames in {}", decode_frames(p).len(), p.display());
+                    }
                     if let Some(d) = dump.as_ref().filter(|_| i % 25 == 0 || files.len() < 25) {
                         let name = format!("{}/{}_{}_{}.rgba", d, p.file_name().unwrap().to_string_lossy(), l.img.w, l.img.h);
                         std::fs::write(name, &l.img.px).unwrap();

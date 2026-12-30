@@ -1,4 +1,4 @@
-//! Videos: Windows decodes (on the graphics card when it can) and plays the sound; each frame lands on our canvas,
+//! Videos and music: Windows decodes (on the graphics card when it can) and plays the sound; each frame lands on our canvas,
 //! so everything we draw over a picture works over a video too.
 use crate::draw::{Rc, rc};
 use crate::img::Img;
@@ -7,13 +7,14 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicIsize;
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::Win32::Foundation::{E_NOTIMPL, HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Power::*;
+use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::core::{BSTR, Interface, PCWSTR, Result, implement};
 
 /// Opened players and what they report. The number says which `open` it belongs to.
@@ -37,7 +38,7 @@ struct Ear {
 }
 
 impl IMFMediaEngineNotify_Impl for Ear_Impl {
-    fn EventNotify(&self, event: u32, _: usize, _: u32) -> Result<()> {
+    fn EventNotify(&self, event: u32, why: usize, code: u32) -> Result<()> {
         let said = match MF_MEDIA_ENGINE_EVENT(event as i32) {
             MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA | MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY | MF_MEDIA_ENGINE_EVENT_FORMATCHANGE => Said::News,
             MF_MEDIA_ENGINE_EVENT_SEEKED | MF_MEDIA_ENGINE_EVENT_FRAMESTEPCOMPLETED => Said::Seeked,
@@ -45,6 +46,9 @@ impl IMFMediaEngineNotify_Impl for Ear_Impl {
             MF_MEDIA_ENGINE_EVENT_ERROR | MF_MEDIA_ENGINE_EVENT_RESOURCELOST | MF_MEDIA_ENGINE_EVENT_STREAMRENDERINGERROR => Said::Failed,
             _ => return Ok(()),
         };
+        if matches!(said, Said::Failed) {
+            crate::trace(&format!("player said {event}: {why} {code:#x}"));
+        }
         SAID.lock().unwrap().push((self.id, said));
         post(self.window, self.msg);
         Ok(())
@@ -53,8 +57,8 @@ impl IMFMediaEngineNotify_Impl for Ear_Impl {
 
 pub struct Player {
     engine: IMFMediaEngineEx,
-    device: ID3D11Device,
-    gpu: ID3D11DeviceContext,
+    /// Music needs no graphics card.
+    card: Option<(ID3D11Device, ID3D11DeviceContext)>,
     /// Size on screen, the frame on the graphics card, and the copy we can read.
     pic: Option<(i32, i32, ID3D11Texture2D, ID3D11Texture2D)>,
     /// A newer frame waits to be fetched.
@@ -69,9 +73,9 @@ pub struct Player {
 unsafe impl Send for Player {}
 
 /// Opens and starts `p` on a thread of its own: slow drives and graphics drivers never hold the window up.
-pub fn open(p: PathBuf, id: u64, sound: f64, window: &'static AtomicIsize, msg: u32) {
+pub fn open(p: PathBuf, music: bool, id: u64, sound: f64, window: &'static AtomicIsize, msg: u32) {
     std::thread::spawn(move || {
-        match unsafe { Player::start(&p, Ear { id, window, msg }, sound) } {
+        match unsafe { Player::start(&p, music, Ear { id, window, msg }, sound) } {
             Ok(v) => OPENED.lock().unwrap().push((id, v)),
             Err(_) => SAID.lock().unwrap().push((id, Said::Failed)),
         }
@@ -79,36 +83,49 @@ pub fn open(p: PathBuf, id: u64, sound: f64, window: &'static AtomicIsize, msg: 
     });
 }
 
+/// AIFF and CAF: Windows cannot read them, we can. Whole file in memory, so none above 1 GB.
+fn apple(p: &std::path::Path) -> Option<Vec<u8>> {
+    let ours = matches!(p.extension()?.to_ascii_lowercase().to_str()?, "aif" | "aiff" | "aifc" | "caf");
+    let small = || std::fs::metadata(p).is_ok_and(|m| m.len() < 1 << 30);
+    if ours && small() { crate::formats::to_wav(&std::fs::read(p).ok()?) } else { None }
+}
+
 impl Player {
-    unsafe fn start(p: &std::path::Path, ear: Ear, sound: f64) -> Result<Player> {
+    unsafe fn start(p: &std::path::Path, music: bool, ear: Ear, sound: f64) -> Result<Player> {
         static ONCE: Once = Once::new();
         unsafe {
             ONCE.call_once(|| {
                 let _ = CoIncrementMTAUsage(); // the engine outlives this thread
                 let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
             });
-            let (mut device, mut gpu) = (None, None);
-            let mut make = |kind, flags| D3D11CreateDevice(None, kind, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut gpu));
-            make(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
-                .or_else(|_| make(D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT))?;
-            let (device, gpu) = (device.unwrap(), gpu.unwrap());
-            let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
-            let (mut token, mut share, mut set) = (0, None, None);
-            MFCreateDXGIDeviceManager(&mut token, &mut share)?;
-            let share = share.unwrap();
-            share.ResetDevice(&device, token)?;
+            let mut set = None;
             MFCreateAttributes(&mut set, 3)?;
             let set = set.unwrap();
+            let (mut device, mut gpu) = (None, None);
+            if !music {
+                let mut make = |kind, flags| D3D11CreateDevice(None, kind, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut gpu));
+                make(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+                    .or_else(|_| make(D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT))?;
+                let device = device.as_ref().unwrap();
+                let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+                let (mut token, mut share) = (0, None);
+                MFCreateDXGIDeviceManager(&mut token, &mut share)?;
+                let share = share.unwrap();
+                share.ResetDevice(device, token)?;
+                set.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &share)?;
+            }
             let ear: IMFMediaEngineNotify = ear.into();
             set.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &ear)?;
-            set.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &share)?;
             set.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
             let factory: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
-            let engine: IMFMediaEngineEx = factory.CreateInstance(0, &set)?.cast()?;
-            let v = Player { engine, device, gpu, pic: None, stale: false, ready: false, next: None, asked: Instant::now() };
+            let engine: IMFMediaEngineEx = factory.CreateInstance(if music { MF_MEDIA_ENGINE_AUDIOONLY.0 as u32 } else { 0 }, &set)?.cast()?;
+            let v = Player { engine, card: device.zip(gpu), pic: None, stale: false, ready: false, next: None, asked: Instant::now() };
             // A stream, not an address: names with # or % stay names.
             let name = wide(p);
-            let file = MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_ALLOW_WRITE_SHARING, PCWSTR(name.as_ptr()))?;
+            let file = match apple(p).and_then(|wav| SHCreateMemStream(Some(&wav))) {
+                Some(wav) => MFCreateMFByteStreamOnStream(&wav)?,
+                None => MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_ALLOW_WRITE_SHARING, PCWSTR(name.as_ptr()))?,
+            };
             v.engine.SetSourceFromByteStream(&file, &BSTR::from_wide(&name[..name.len() - 1]))?;
             v.sound(sound);
             v.engine.Play()?;
@@ -118,6 +135,10 @@ impl Player {
 
     /// Has a new frame come up? Asked once per screen refresh.
     pub fn tick(&mut self) -> bool {
+        if self.card.is_none() {
+            let now = self.known();
+            return now != std::mem::replace(&mut self.ready, now); // only its start is news
+        }
         let mut at = 0;
         // S_FALSE means "nothing new" and the wrapper hides it, so this asks directly.
         let new = unsafe { (Interface::vtable(&self.engine).base__.OnVideoStreamTick)(self.engine.as_raw(), &mut at) }.0 == 0;
@@ -127,15 +148,22 @@ impl Player {
     }
     /// Frames may still come: playing, starting, or a seek is on its way.
     pub fn rolling(&self) -> bool {
-        !self.paused() || !self.ready || self.asked.elapsed() < Duration::from_millis(700)
+        !self.ready || self.card.is_some() && (!self.paused() || self.asked.elapsed() < Duration::from_millis(700))
     }
-    /// The first frame is there.
+    pub fn music(&self) -> bool {
+        self.card.is_none()
+    }
+    /// Length and tracks are known.
+    fn known(&self) -> bool {
+        unsafe { self.engine.GetReadyState() >= 1 }
+    }
+    /// The first frame is there. Music: it plays.
     pub fn ready(&self) -> bool {
         self.ready
     }
-    /// The file opened, but Windows has no decoder for its picture.
+    /// The file opened, but Windows has no decoder for its picture (music: its sound).
     pub fn blind(&self) -> bool {
-        unsafe { self.engine.GetReadyState() >= 1 && !self.engine.HasVideo().as_bool() }
+        self.known() && !unsafe { if self.music() { self.engine.HasAudio() } else { self.engine.HasVideo() } }.as_bool()
     }
     pub fn paused(&self) -> bool {
         unsafe { self.engine.IsPaused() }.as_bool()
@@ -213,15 +241,20 @@ impl Player {
                 MiscFlags: 0,
             };
             let mut t = None;
-            unsafe { self.device.CreateTexture2D(&d, None, Some(&mut t)) }.map(|_| t.unwrap())
+            let (device, _) = self.card.as_ref().ok_or(E_NOTIMPL)?;
+            unsafe { device.CreateTexture2D(&d, None, Some(&mut t)) }.map(|_| t.unwrap())
         };
         Ok((make(D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET.0 as u32, 0)?, make(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32)?))
+    }
+
+    fn gpu(&self) -> Result<&ID3D11DeviceContext> {
+        Ok(&self.card.as_ref().ok_or(E_NOTIMPL)?.1)
     }
 
     fn fetch(&self, w: i32, h: i32, tex: &ID3D11Texture2D, copy: &ID3D11Texture2D) -> Result<()> {
         unsafe {
             self.engine.TransferVideoFrame(tex, None, &RECT { left: 0, top: 0, right: w, bottom: h }, None)?;
-            self.gpu.CopyResource(copy, tex);
+            self.gpu()?.CopyResource(copy, tex);
         }
         Ok(())
     }
@@ -229,11 +262,12 @@ impl Player {
     fn read(&self, w: i32, h: i32, copy: &ID3D11Texture2D, mut line: impl FnMut(usize, &[u32])) -> Result<()> {
         let mut m = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
-            self.gpu.Map(copy, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            let gpu = self.gpu()?;
+            gpu.Map(copy, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
             for y in 0..h as usize {
                 line(y, std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize) as *const u32, w as usize));
             }
-            self.gpu.Unmap(copy, 0);
+            gpu.Unmap(copy, 0);
         }
         Ok(())
     }
@@ -275,9 +309,9 @@ impl Drop for Player {
     }
 }
 
-/// While a video runs the screen stays on.
-pub fn keep_awake(on: bool) {
-    let what = if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS };
+/// While a video runs the screen stays on; music only keeps the computer awake.
+pub fn keep_awake(on: bool, screen: bool) {
+    let what = if !on { ES_CONTINUOUS } else if screen { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS | ES_SYSTEM_REQUIRED };
     unsafe { SetThreadExecutionState(what) };
 }
 

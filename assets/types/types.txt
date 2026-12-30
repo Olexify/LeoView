@@ -1,6 +1,6 @@
 # tag colour kind extensions. One file type per line: its icon and tag in Explorer, its tag in the ribbon.
 # Line order gives the icon numbers in the exe: add new ones at the end.
-JPG  E8912D picture jpg jpeg jpe jfif
+JPG  E8912D picture jpg jpeg jpe jfif mpo
 PNG  2F80ED picture png
 APNG 1FA3C9 picture apng
 GIF  C13FC4 picture gif
@@ -10,11 +10,11 @@ ICO  8A6D3B picture ico
 TIF  7A5AF0 picture tif tiff
 TGA  A0522D picture tga
 QOI  C2447A picture qoi
-PNM  5D7F3A picture pnm ppm pgm pbm
+PNM  5D7F3A picture pnm ppm pgm pbm pam
 HDR  D4A017 picture hdr
 DDS  47708F picture dds
-HEIC D6336C picture heic heif
-AVIF E0562B picture avif
+HEIC D6336C picture heic heif hif heics
+AVIF E0562B picture avif avifs
 JXR  3E8E8A picture jxr wdp hdp
 DNG  4B5563 picture dng
 CR2  B3261E picture cr2
@@ -39,3 +39,23 @@ MPG  4D7C2A video mpg mpeg
 M2TS 5B5BD6 video m2ts
 3GP  9A6B14 video 3gp
 OGV  5F6F52 video ogv
+JXL  2AA198 picture jxl
+JP2  8A7A2B picture jp2 j2k jpf jpx j2c
+PSD  1C5FB8 picture psd psb
+SVG  E08A00 picture svg svgz
+EXR  A3462F picture exr
+ICNS 5C6BC0 picture icns
+CUR  7A6A58 picture cur
+RAW  66573F picture 3fr erf kdc dcr mrw x3f srf sr2 rwl iiq gpr mef mos
+MP3  E0457B music mp3
+M4A  F2555A music m4a m4b
+AAC  C8553D music aac adts
+FLAC 0F9BB4 music flac
+WAV  5577CC music wav
+WMA  3A7BD5 music wma
+OGG  6E9E2E music ogg oga weba
+OPUS 8E5BD0 music opus
+MKA  7C3AED music mka
+AC3  7A7F87 music ac3 ec3
+AIFF 9B6A3C music aif aiff aifc
+CAF  6B8FA3 music caf amr mp2 mpa

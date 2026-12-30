@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 
 mod draw;
+mod formats;
 mod img;
 mod player;
 mod shell;
@@ -63,6 +64,8 @@ const T_HIDE: usize = 4;
 /// Repeats, but only while Windows holds our loop (moving the window, a dialog) and a video runs.
 const T_VIDEO: usize = 5;
 const T_SLIDE: usize = 6;
+/// Repeats while music plays: its time line moves on.
+const T_SONG: usize = 7;
 
 // ---------------------------------------------------------------- documents
 
@@ -102,6 +105,7 @@ struct Doc {
     stamp: u64,
     frames: Frames,
     frame: usize,
+    song: Vec<String>,
 }
 
 impl Doc {
@@ -403,8 +407,8 @@ const HELP: &[(&str, &str)] = &[
     ("O (hold)", "See the original"),
     ("T  /  I", "Keep the ribbon up / photo info"),
     ("Right-click a bar", "How the bars appear and leave"),
-    ("Space on a video", "Play / pause, Esc returns to the still"),
-    ("Left / Right in a video", "Jump 5 s, Shift 30 s. Paused: previous / next"),
+    ("Space on a video or song", "Play / pause, Esc stops it"),
+    ("Left / Right while it plays", "Jump 5 s, Shift 30 s. Paused: previous / next"),
     ("Up / Down, wheel,  M", "Volume, mute"),
     ("[  /  ]     ,  /  .     L", "Speed, one frame back / on, repeat"),
     ("Ctrl+C  /  Ctrl+S in a video", "Copy / save this frame"),
@@ -426,6 +430,9 @@ const DECK: [(Cmd, &str); 6] = [
 ];
 const TIME: usize = 6;
 const SOUND: usize = 7;
+/// The speed ruler above the video controls, and the upright volume line at the right edge.
+const RATE: usize = 8;
+const LOUD: usize = 9;
 
 const BACKDROPS: [(&str, u32); 5] =
     [("Checkerboard", 0), ("Black", 0), ("White", 0xFFFFFF), ("Grey", 0x808080), ("Magenta", 0xFF00FF)];
@@ -436,7 +443,7 @@ const BACKDROPS: [(&str, u32); 5] =
 enum Hit {
     Picture,
     Tool(usize),
-    /// A place on the video controls: `DECK`, `TIME` or `SOUND`.
+    /// A place on the video controls: `DECK`, `TIME`, `SOUND`, `RATE` or `LOUD`.
     Deck(usize),
     Chip(usize),
     Slider(usize),
@@ -463,6 +470,8 @@ enum Drag {
     Map,
     Slider(usize),
     Deck(usize),
+    /// The speed ruler. Let go without moving it: normal speed.
+    Rate { from: i32, start: f64, moved: bool },
     Press(Hit),
 }
 
@@ -557,6 +566,9 @@ struct App {
     base: Vec<u32>,
     geo: Geo,
     painted: Option<(Geo, Adjust, usize)>,
+    monitor: HMONITOR,
+    /// None on an sRGB screen: nothing to change.
+    screen_colours: Option<img::Screen>,
     chips: Option<(u64, i32, Vec<Img>, Adjust)>,
     icons: Vec<Img>,
     map: Option<(u64, Adjust, Img)>,
@@ -570,7 +582,10 @@ struct App {
     play_id: u64,
     volume: i32,
     mute: bool,
-    speed: usize,
+    speed: f64,
+    /// The mouse is near the right edge of a video, and how far the volume line there has faded in.
+    loud: bool,
+    loud_fade: f32,
     repeat: bool,
     todo: Vec<Todo>,
     dirty: bool,
@@ -598,7 +613,7 @@ impl App {
             self.dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
             self.aim(p.clone());
             // Opened on purpose: it plays. Only browsing past a video leaves it still.
-            if shell::is_video(&p) && !self.playing && p.exists() {
+            if shell::plays(&p) && !self.playing && p.exists() {
                 self.start(p);
             }
         }
@@ -611,7 +626,7 @@ impl App {
         std::thread::spawn(move || {
             let list = std::fs::read_dir(&dir).into_iter().flatten().flatten();
             let mut v: Vec<Entry> = list
-                .filter(|e| shell::is_image(&e.path()) || shell::is_video(&e.path()))
+                .filter(|e| shell::is_image(&e.path()) || shell::plays(&e.path()))
                 .filter_map(|e| {
                     let m = e.metadata().ok()?;
                     let t = |t: std::io::Result<SystemTime>| t.unwrap_or(SystemTime::UNIX_EPOCH);
@@ -660,7 +675,7 @@ impl App {
             // A folder was opened. (A pasted picture has no path and stays.)
             None if self.doc.as_ref().is_none_or(|d| d.path.is_some()) => {
                 if self.files.is_empty() {
-                    self.say("No pictures in this folder");
+                    self.say("Nothing to show in this folder");
                 }
                 self.jump(0);
             }
@@ -726,7 +741,7 @@ impl App {
         let (to, n) = (self.idx as isize + step, self.files.len() as isize);
         self.jump(to.rem_euclid(n) as usize);
         if n > 1 && !(0..n).contains(&to) {
-            self.say(if to < 0 { "Jumped to the last picture" } else { "Back to the first picture" });
+            self.say(if to < 0 { "Jumped to the last one" } else { "Back to the first one" });
         }
     }
 
@@ -734,7 +749,7 @@ impl App {
         if self.target.as_ref() != Some(&p) {
             self.error = None; // it belongs to the file we are leaving
             // From a playing video to the next it keeps playing; from a paused one, or to a picture, it just shows.
-            let on = self.playing && !self.paused() && shell::is_video(&p);
+            let on = self.playing && !self.paused() && shell::plays(&p);
             self.stop();
             if on {
                 self.start(p.clone());
@@ -788,6 +803,7 @@ impl App {
                     stamp: next_stamp(),
                     frames: vec![],
                     frame: 0,
+                    song: photo.song.clone(),
                 };
                 self.show(doc, hist);
                 if l.animated {
@@ -812,14 +828,24 @@ impl App {
         }
     }
 
-    /// The video on screen: a still with a play button until it plays.
+    /// The video or song on screen: a still with a play button until it plays.
     fn video(&self) -> Option<&Path> {
-        self.target.as_deref().filter(|p| self.shown() && shell::is_video(p))
+        self.target.as_deref().filter(|p| self.shown() && shell::plays(p))
     }
 
     /// The picture on screen is a video's still, also while the next file is loading.
     fn on_video(&self) -> bool {
-        self.doc.as_ref().and_then(|d| d.path.as_deref()).is_some_and(shell::is_video)
+        self.doc.as_ref().and_then(|d| d.path.as_deref()).is_some_and(shell::plays)
+    }
+
+    /// A cover is on screen.
+    fn on_music(&self) -> bool {
+        self.doc.as_ref().and_then(|d| d.path.as_deref()).is_some_and(shell::is_music)
+    }
+
+    /// Music is playing. Its controls stay up: there is nothing they could cover.
+    fn music(&self) -> bool {
+        self.player.as_ref().is_some_and(|v| v.music())
     }
 
     fn shown(&self) -> bool {
@@ -939,10 +965,13 @@ impl App {
     /// Comes and goes with the mouse.
     fn floats(&self, bar: usize) -> bool {
         // While a video plays only its controls come up; the ribbon would cover the picture.
-        !(bar == RIBBON && self.player.is_some()) && (self.bars[bar] != 3 && !self.pinned(bar) && (bar == TOOLBAR || self.files.len() > 1))
+        !(bar == RIBBON && self.player.is_some() && !self.music()) && (self.bars[bar] != 3 && !self.pinned(bar) && (bar == TOOLBAR || self.files.len() > 1))
     }
     fn up(&self, bar: usize) -> bool {
-        self.pinned(bar) || self.tools && self.floats(bar)
+        self.stays(bar) || self.tools && self.floats(bar)
+    }
+    fn stays(&self, bar: usize) -> bool {
+        self.pinned(bar) || bar == TOOLBAR && self.music() && self.bars[bar] != 3
     }
     /// The bottom edge the bars stand on.
     fn floor(&self) -> i32 {
@@ -950,7 +979,9 @@ impl App {
     }
     /// Where the picture lives: the window minus pinned panels.
     fn area(&self) -> Rc {
-        rc(0, 0, self.c.w, (self.floor() - self.bar_h()).max(1))
+        // A cover leaves room for its title and the controls.
+        let song = if self.on_music() && self.c.h > self.px(320) { self.px(64) + self.px(74) - self.bar_h() } else { 0 };
+        rc(0, 0, self.c.w, (self.floor() - self.bar_h() - song).max(1))
     }
     fn size(&self) -> (f64, f64) {
         self.doc.as_ref().map_or((1., 1.), |d| (d.cur.w as f64, d.cur.h as f64))
@@ -1023,7 +1054,7 @@ impl App {
         self.animating() || self.rolling()
     }
     fn animating(&self) -> bool {
-        self.glide.is_some() || self.fade != self.tools as u8 as f32 || self.edge_scroll() != (0., 0.)
+        self.glide.is_some() || self.loud_fade != self.loud as u8 as f32 || self.fade != self.tools as u8 as f32 || self.edge_scroll() != (0., 0.)
     }
     fn rolling(&self) -> bool {
         self.player.as_ref().is_some_and(|v| v.rolling()) && !unsafe { IsIconic(self.hwnd) }.as_bool()
@@ -1074,6 +1105,9 @@ impl App {
             draw |= new;
             if first && new {
                 trace("video plays");
+                if v.music() {
+                    unsafe { SetTimer(Some(self.hwnd), T_SONG, 250, None) };
+                }
                 if let Some(t) = self.target.as_ref().and_then(|p| self.left_at.remove(p)) {
                     v.seek(t);
                     self.say_for(&format!("Goes on at {}. Home starts over", clock(t)), 3000);
@@ -1096,6 +1130,7 @@ impl App {
             }
         }
         let step = dt as f32 / 0.12;
+        self.loud_fade = if self.loud { (self.loud_fade + step).min(1.) } else { (self.loud_fade - step).max(0.) };
         self.fade = if self.tools { (self.fade + step).min(1.) } else { (self.fade - step).max(0.) };
         let v = self.edge_scroll();
         if v != (0., 0.) {
@@ -1121,7 +1156,7 @@ impl App {
     fn end_slides(&mut self) {
         if std::mem::take(&mut self.slides) {
             let _ = unsafe { KillTimer(Some(self.hwnd), T_SLIDE) };
-            player::keep_awake(false);
+            player::keep_awake(false, false);
             self.say("Slideshow stopped");
         }
     }
@@ -1141,7 +1176,7 @@ impl App {
         if saving {
             self.say("Still saving this file, one moment");
         } else if self.on_video() {
-            self.say("Editing is for pictures. Space plays the video");
+            self.say("Editing is for pictures. Space plays this");
         } else {
             return false;
         }
@@ -1359,7 +1394,7 @@ impl App {
         match c {
             Cmd::Undo => self.binned.is_none() && h.is_none_or(|h| h.undo.is_empty()),
             Cmd::TurnRight | Cmd::Mirror | Cmd::Flip | Cmd::CropTool | Cmd::Filters | Cmd::Auto | Cmd::SaveAs => h.is_none() || self.on_video(),
-            Cmd::Save => h.is_none() || self.on_video() && !self.playing,
+            Cmd::Save => h.is_none() || self.on_video() && !self.playing || self.on_music(),
             Cmd::Copy | Cmd::Fit => h.is_none(),
             Cmd::CopyPath | Cmd::Explore | Cmd::Delete => self.target.is_none(),
             Cmd::Slides => self.files.len() < 2,
@@ -1377,7 +1412,7 @@ impl App {
         }
         #[rustfmt::skip]
         let edits = matches!(c, Cmd::CropTool | Cmd::SelectAll | Cmd::Filters | Cmd::Preset(_) | Cmd::Auto | Cmd::Lift | Cmd::Save | Cmd::SaveAs);
-        if edits && !(self.playing && c == Cmd::Save) && self.on_video() && self.locked() {
+        if edits && !(self.playing && c == Cmd::Save && !self.on_music()) && self.on_video() && self.locked() {
             return;
         }
         let mid = self.area().mid();
@@ -1400,6 +1435,7 @@ impl App {
                         stamp: next_stamp(),
                         frames: vec![],
                         frame: 0,
+                        song: vec![],
                     };
                     self.keep_edits();
                     self.target = None;
@@ -1453,7 +1489,7 @@ impl App {
                 }
             }
             Cmd::Unselect => self.clear_sel(),
-            Cmd::Copy | Cmd::Save if self.player.as_ref().is_some_and(|v| v.ready()) => match self.player.as_ref().unwrap().grab() {
+            Cmd::Copy | Cmd::Save if self.player.as_ref().is_some_and(|v| v.ready() && !v.music()) => match self.player.as_ref().unwrap().grab() {
                 Ok(i) if c == Cmd::Save => self.save_frame(i),
                 Ok(i) => {
                     let ok = shell::copy_image(self.hwnd, &i, None);
@@ -1533,7 +1569,7 @@ impl App {
             Cmd::Play => {
                 if let Some(v) = &mut self.player {
                     v.toggle();
-                    player::keep_awake(!v.paused());
+                    player::keep_awake(!v.paused(), !v.music());
                 } else if let Some(p) = self.video().map(Path::to_path_buf).filter(|_| !self.playing) {
                     self.start(p);
                 }
@@ -1557,17 +1593,15 @@ impl App {
             }
             Cmd::Speed(by) => {
                 // The button goes round; the keys stop at the ends.
-                let (n, to) = (SPEEDS.len() as i32, self.speed as i32 + by);
-                self.speed = if self.over == Hit::Deck(4) { to.rem_euclid(n) } else { to.clamp(0, n - 1) } as usize;
-                if let Some(v) = &self.player {
-                    v.speed(SPEEDS[self.speed]);
-                }
-                self.say_for(&format!("Speed {}×", SPEEDS[self.speed]), 900);
+                let next = if by > 0 { SPEEDS.iter().find(|v| **v > self.speed) } else { SPEEDS.iter().rev().find(|v| **v < self.speed) };
+                let end = if self.over == Hit::Deck(4) { SPEEDS[0] } else { self.speed };
+                self.rate(next.copied().unwrap_or(end));
+                self.say_for(&format!("Speed {}×", self.speed), 900);
             }
             Cmd::Step(on) => {
-                if let Some(v) = &mut self.player {
+                if let Some(v) = self.player.as_mut().filter(|v| !v.music()) {
                     v.step(on);
-                    player::keep_awake(false);
+                    player::keep_awake(false, false);
                 }
             }
             Cmd::Repeat => {
@@ -1615,7 +1649,7 @@ impl App {
                 if self.full.is_none() {
                     self.todo.push(Todo::Full);
                 }
-                player::keep_awake(true);
+                player::keep_awake(true, true);
                 self.next_slide();
                 self.say("Slideshow. Any key stops it, arrows go on by hand");
             }
@@ -1654,7 +1688,7 @@ impl App {
         self.dirty = true;
     }
 
-    // ------------------------------------------------------------ videos
+    // ------------------------------------------------------------ videos and music
 
     fn start(&mut self, p: PathBuf) {
         self.clear_sel();
@@ -1665,18 +1699,20 @@ impl App {
         self.playing = true;
         self.play_id += 1;
         trace("video asked");
-        player::open(p, self.play_id, self.loudness(), &WINDOW, WM_VIDEO);
-        player::keep_awake(true);
+        let music = shell::is_music(&p);
+        player::open(p, music, self.play_id, self.loudness(), &WINDOW, WM_VIDEO);
+        player::keep_awake(true, !music);
     }
 
     fn stop(&mut self) {
         if std::mem::take(&mut self.playing) {
             if let (Some(v), Some(p)) = (self.player.take().filter(|v| v.ready()), &self.target) {
                 let (at, len) = (v.at(), v.length());
-                if at > 10. && at < len - 10. { self.left_at.insert(p.clone(), at) } else { self.left_at.remove(p) };
+                // A song starts over; an audiobook goes on.
+                if at > 10. && at < len - 10. && (!v.music() || len > 1200.) { self.left_at.insert(p.clone(), at) } else { self.left_at.remove(p) };
             }
             self.play_id += 1;
-            player::keep_awake(false);
+            player::keep_awake(false, false);
             self.dirty = true;
         }
     }
@@ -1694,11 +1730,21 @@ impl App {
         }
     }
 
+    fn rate(&mut self, v: f64) {
+        let v = (v.clamp(SPEEDS[0], SPEEDS[SPEEDS.len() - 1]) * 20.).round() / 20.;
+        if v != std::mem::replace(&mut self.speed, v) {
+            if let Some(p) = &self.player {
+                p.speed(v);
+            }
+            self.dirty = true;
+        }
+    }
+
     fn video_said(&mut self) {
         let opened = std::mem::take(&mut *player::OPENED.lock().unwrap());
         if let Some((_, v)) = opened.into_iter().find(|o| o.0 == self.play_id && self.playing) {
             v.sound(self.loudness());
-            v.speed(SPEEDS[self.speed]);
+            v.speed(self.speed);
             v.repeat(self.repeat);
             self.player = Some(v);
         }
@@ -1710,20 +1756,28 @@ impl App {
                 Said::News => {}
                 Said::Seeked => self.player.iter_mut().for_each(|v| v.seeked()),
                 Said::Ended => {
+                    let music = self.music();
                     self.stop();
                     self.refresh();
+                    let next = self.files.get(self.idx + 1).map(|e| e.path.clone()).filter(|p| music && shell::is_music(p));
+                    if let Some(p) = next {
+                        self.jump(self.idx + 1);
+                        self.start(p);
+                    }
                 }
                 Said::Failed => {
                     let began = self.player.as_ref().is_some_and(|v| v.ready());
                     self.stop();
                     self.target.as_ref().map(|p| self.left_at.remove(p)); // not back to the broken spot
                     if began {
-                        self.say_for("The video broke off here. Space starts it again", 4000);
+                        self.say_for("It broke off here. Space starts it again", 4000);
                     } else if let Some(p) = &self.target {
                         trace("video opened elsewhere");
-                        let why = "Windows has no decoder for this video";
+                        let music = shell::is_music(p);
+                        let why = if music { "Windows can't play this kind of music" } else { "Windows has no decoder for this video" };
                         match shell::open_elsewhere(p) {
                             Some(who) => self.say_for(&format!("{why}, opening {who}"), 5000),
+                            None if music => self.say_for(why, 5000),
                             None => self.say_for(&format!("{why}. The HEVC or AV1 extension from the Microsoft Store adds one"), 8000),
                         }
                     }
@@ -1747,7 +1801,7 @@ impl App {
 
     /// Where the running video is drawn; None until its first frame is there.
     fn screen(&self) -> Option<Rc> {
-        self.player.as_ref().filter(|v| v.ready()).map(|v| player::fit(v.size().1, self.area()))
+        self.player.as_ref().filter(|v| v.ready() && !v.music()).map(|v| player::fit(v.size().1, self.area()))
     }
 
     /// The video controls: their panel, the places of `DECK`, `TIME` and `SOUND` (empty when there is no room), the two clocks.
@@ -1782,11 +1836,37 @@ impl App {
         (r, places, [rc(now, r.y, self.px(58), r.h), rc(all, r.y, if roomy { self.px(58) } else { 0 }, r.h)])
     }
 
+    /// The speed ruler: centred above the controls of a video. Empty when there is no room.
+    fn ruler(&self) -> Rc {
+        let (r, w, h) = (self.deck().0, self.px(280), self.px(48));
+        if self.player.as_ref().is_none_or(|v| v.music()) || r.w < w || r.y < h + self.px(80) {
+            return Rc::default();
+        }
+        rc((self.c.w - w) / 2, r.y - self.px(8) - h, w, h)
+    }
+    /// The volume at the right edge: its panel and its line.
+    fn louder(&self) -> (Rc, Rc) {
+        let room = self.deck().0.y - self.px(32);
+        let (w, h) = (self.px(44), room.min(self.px(230)));
+        if self.player.is_none() || h < self.px(100) || self.c.w < self.px(200) {
+            return Default::default();
+        }
+        let r = rc(self.c.w - w - self.px(12), self.px(16) + (room - h) / 2, w, h);
+        (r, rc(r.x + (w - self.px(4)) / 2, r.y + self.px(38), self.px(4), h - self.px(56)))
+    }
+    fn show_loud(&mut self, on: bool) {
+        if on != std::mem::replace(&mut self.loud, on) {
+            self.last_tick = Instant::now();
+            self.dirty = true;
+            shell::post(&WINDOW, WM_NULL); // the main loop draws the fade
+        }
+    }
+
     /// The time or volume line follows the mouse.
-    fn deck_to(&mut self, i: usize, x: i32) {
-        let r = self.deck().1[i];
-        let v = ((x - r.x) as f64 / r.w.max(1) as f64).clamp(0., 1.);
-        if i == SOUND {
+    fn deck_to(&mut self, i: usize, p: (i32, i32)) {
+        let r = if i == LOUD { self.louder().1 } else { self.deck().1[i] };
+        let v = if i == LOUD { (r.y + r.h - p.1) as f64 / r.h.max(1) as f64 } else { (p.0 - r.x) as f64 / r.w.max(1) as f64 }.clamp(0., 1.);
+        if i != TIME {
             (self.volume, self.mute) = ((v * 100.).round() as i32, false);
             self.sound();
         } else if let Some(p) = &mut self.player {
@@ -1810,7 +1890,7 @@ impl App {
                 0 => self.icon(Ic::Prev, *b, TEXT, GOLD),
                 2 => self.icon(Ic::Next, *b, TEXT, GOLD),
                 5 => self.icon(Ic::Full, *b, if self.full.is_some() { GOLD } else { TEXT }, GOLD),
-                4 => self.c.text(&format!("{}×", SPEEDS[self.speed]), *b, Font::Small, if SPEEDS[self.speed] == 1. { TEXT } else { GOLD }, 1),
+                4 => self.c.text(&format!("{}×", self.speed), *b, Font::Small, if self.speed == 1. { TEXT } else { GOLD }, 1),
                 1 => self.c.text(if paused { "\u{E768}" } else { "\u{E769}" }, *b, Font::Glyph, GOLD, 1),
                 _ => {
                     let quiet = self.mute || self.volume == 0;
@@ -1832,7 +1912,11 @@ impl App {
             let k = self.px(if on == Hit::Deck(i) { 14 } else { 10 });
             self.c.round(rc(b.x + full - k / 2, b.y + (b.h - k) / 2, k, k), k as f32, GOLD, 1., 0.);
         }
-        let Hit::Deck(i) = on else { return };
+        let ruler = self.ruler();
+        if ruler.w > 0 {
+            self.paint_ruler(ruler, on == Hit::Deck(RATE) || matches!(self.drag, Drag::Rate { .. }));
+        }
+        let Hit::Deck(i @ 0..=SOUND) = on else { return };
         let (tip, x) = if i == TIME {
             let b = place[TIME];
             let x = self.mouse.0.clamp(b.x, b.x + b.w);
@@ -1842,7 +1926,46 @@ impl App {
         } else {
             (DECK[i].1.to_string(), place[i].mid().0)
         };
-        self.tip(&tip, x, r.y);
+        // Over the ruler, not on it.
+        let above = (x - ruler.mid().0).abs() < ruler.w / 2 + self.px(60);
+        self.tip(&tip, x, if ruler.w > 0 && above { ruler.y } else { r.y });
+    }
+
+    fn paint_ruler(&mut self, r: Rc, lit: bool) {
+        self.c.panel(r, 12. * self.s);
+        let (mid, step, half) = (r.x + r.w / 2, self.px(10), r.w / 2 - self.px(10));
+        let (thin, foot) = (self.px(1).max(1), r.y + r.h - self.px(8));
+        let now = (self.speed * 20.).round() as i32;
+        for n in (SPEEDS[0] * 20.) as i32..=(SPEEDS[SPEEDS.len() - 1] * 20.) as i32 {
+            let off = (n - now) * step;
+            if off.abs() <= half {
+                let h = self.px(if n % 10 == 0 { 14 } else if n % 5 == 0 { 10 } else { 5 });
+                let a = (1. - off.abs() as f32 / half as f32) * if lit { 0.9 } else { 0.6 };
+                self.c.fill(rc(mid + off, foot - h, thin, h), if n == 20 { GOLD } else { 0xFFFFFF }, a);
+            }
+        }
+        self.c.round(rc(mid - self.px(1), foot - self.px(16), self.px(3), self.px(18)), 2. * self.s, GOLD, 1., 0.);
+        let (t, ink) = (format!("{}×", self.speed), if self.speed == 1. { TEXT } else { GOLD });
+        self.c.text(&t, rc(r.x, r.y + self.px(3), r.w, self.px(20)), Font::Small, ink, 1);
+    }
+
+    fn paint_loud(&mut self) {
+        let ((r, b), v) = (self.louder(), self.loudness());
+        if r.w == 0 {
+            return;
+        }
+        let under = (self.loud_fade < 1.).then(|| self.c.rows(r).to_vec());
+        self.c.panel(r, 12. * self.s);
+        self.c.text(&format!("{}", (v * 100.).round()), rc(r.x, r.y + self.px(6), r.w, self.px(22)), Font::Small, if v == 0. { MUTED } else { TEXT }, 1);
+        let (rad, full) = (b.w as f32, (b.h as f64 * v).round() as i32);
+        let k = self.px(if self.over == Hit::Deck(LOUD) || self.drag == Drag::Deck(LOUD) { 16 } else { 12 });
+        self.c.round(b, rad, 0xFFFFFF, 0.2, 0.);
+        self.c.round(rc(b.x, b.y + b.h - full, b.w, full), rad, GOLD, 1., 0.);
+        self.c.round(rc(b.x + (b.w - k) / 2, b.y + b.h - full - k / 2, k, k), k as f32, GOLD, 1., 0.);
+        if let Some(u) = under {
+            let a = 256 - (self.loud_fade * 256.) as u32;
+            self.c.rows(r).iter_mut().zip(u).for_each(|(p, u)| *p = mix(*p, u, a));
+        }
     }
 
     fn deleted(&mut self, p: &Path, forever: bool) {
@@ -1940,6 +2063,9 @@ impl App {
             return true;
         }
         let film = |on: bool| match vk {
+            VK_MEDIA_PLAY_PAUSE if on => Some(Cmd::Play),
+            VK_MEDIA_PREV_TRACK if on => Some(Cmd::Prev),
+            VK_MEDIA_NEXT_TRACK if on => Some(Cmd::Next),
             _ if ctrl || !on => None,
             VK_LEFT | VK_RIGHT if !shift && self.paused() => None, // previous / next file, as on a picture
             VK_LEFT | VK_RIGHT => Some(Cmd::Seek(arrow.0 as i32 * if shift { 30 } else { 5 })),
@@ -2137,6 +2263,12 @@ impl App {
                 return i.or_else(|| chips.iter().position(|r| r.has(p)).map(Hit::Ratio)).unwrap_or(Hit::Dead);
             }
         }
+        if self.loud && self.louder().0.has(p) {
+            return Hit::Deck(LOUD);
+        }
+        if self.up(TOOLBAR) && self.ruler().has(p) {
+            return Hit::Deck(RATE);
+        }
         if self.player.is_some() && self.up(TOOLBAR) && self.deck().0.has(p) {
             let (r, b, _) = self.deck();
             let zone = |i: usize| if i < 6 || b[i].w == 0 { b[i] } else { rc(b[i].x - self.px(7), r.y, b[i].w + self.px(14), r.h) };
@@ -2208,8 +2340,9 @@ impl App {
                 self.slide(i, p.0);
                 Drag::Slider(i)
             }
-            Hit::Deck(i @ (TIME | SOUND)) => {
-                self.deck_to(i, p.0);
+            Hit::Deck(RATE) => Drag::Rate { from: p.0, start: self.speed, moved: false },
+            Hit::Deck(i @ (TIME | SOUND | LOUD)) => {
+                self.deck_to(i, p);
                 Drag::Deck(i)
             }
             Hit::Map if !right => {
@@ -2259,13 +2392,16 @@ impl App {
         // The bars show up near the bottom edge and leave when the cursor does.
         let (floor, mut top) = (self.floor(), self.floor() - if self.bars[ZONE] == 1 { self.c.h / 3 } else { self.px(48) });
         if self.tools && self.floats(TOOLBAR) {
-            top = top.min(self.tools_layout().0.y - self.px(24));
+            let ruler = self.ruler();
+            top = top.min(if ruler.w > 0 { ruler.y } else { self.tools_layout().0.y } - self.px(24));
         }
         if self.tools && self.floats(RIBBON) {
             top = top.min(self.strip_panel().y - self.px(24));
         }
         let free = self.menu.is_none() && self.sel.is_none() && !self.blank();
         self.reveal(self.choosing() || free && (top..floor).contains(&p.1));
+        let edge = self.louder().0;
+        self.show_loud(free && self.bars[TOOLBAR] != 3 && edge.w > 0 && p.0 >= edge.x - self.px(40) && p.1 < edge.y + edge.h + self.px(40));
         let over = self.hit(p);
         self.dirty |= over != self.over || over == Hit::Deck(TIME);
         self.over = over;
@@ -2294,7 +2430,16 @@ impl App {
         let img = self.to_img(p);
         let ratio = if shift && self.ratio == 0 { Some(1.) } else { RATIOS[self.ratio].1 };
         match self.drag {
-            Drag::Deck(i) => self.deck_to(i, p.0),
+            Drag::Deck(i) => self.deck_to(i, p),
+            // The ruler goes with the hand, so the numbers go the other way.
+            Drag::Rate { from, start, moved } => {
+                let by = p.0 - from;
+                let moved = moved || by.abs() >= self.px(4);
+                self.drag = Drag::Rate { from, start, moved };
+                if moved {
+                    self.rate(start - by as f64 / self.px(10) as f64 * 0.05);
+                }
+            }
             Drag::Maybe { from, select, .. } => {
                 let far = self.px(4);
                 if (p.0 - from.0).abs() < far && (p.1 - from.1).abs() < far {
@@ -2387,6 +2532,7 @@ impl App {
                 self.retitle();
                 self.play();
             }
+            Drag::Rate { moved: false, .. } => self.rate(1.),
             Drag::Press(hit) if hit == self.hit(p) => match hit {
                 Hit::Tool(i) => self.run(TOOLS[i].0),
                 Hit::Deck(i) => self.run(DECK[i].0),
@@ -2452,6 +2598,7 @@ impl App {
                 }
             }
             Hit::Deck(TIME) => self.run(Cmd::Seek((notches * 5.).round() as i32)),
+            Hit::Deck(RATE | 4) => self.rate(self.speed + (notches * 0.05).abs().max(0.05).copysign(notches)),
             _ if self.playing => self.run(Cmd::Volume((notches * 5.).round() as i32)),
             _ => {
                 self.menu = None;
@@ -2510,7 +2657,7 @@ impl App {
     /// Windows runs its own loop now (moving the window, a dialog): a timer keeps the video going meanwhile.
     fn held(&self, on: bool) {
         unsafe {
-            if on && self.playing {
+            if on && self.playing && !self.music() {
                 SetTimer(Some(self.hwnd), T_VIDEO, 15, None);
             } else {
                 let _ = KillTimer(Some(self.hwnd), T_VIDEO);
@@ -2604,7 +2751,29 @@ impl App {
                 };
             }
         });
+        if let Some(s) = &self.screen_colours {
+            s.apply(&mut self.base);
+        }
         self.painted = Some((geo, adj, self.backdrop));
+    }
+
+    /// The window is on another screen, or that screen changed: show colours the way it needs them.
+    fn match_screen(&mut self, changed: bool) {
+        let m = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
+        if std::mem::replace(&mut self.monitor, m) != m || changed {
+            self.screen_colours = shell::screen_profile(m).and_then(|icc| img::Screen::new(&icc));
+            (self.painted, self.dirty) = (None, true);
+        }
+    }
+
+    /// Title, artist and album under the cover.
+    fn paint_song(&mut self) {
+        let Some(song) = self.doc.as_ref().map(|d| d.song.clone()) else { return };
+        let (a, line) = (self.area(), self.px(24));
+        for (i, l) in song.iter().enumerate() {
+            let (font, color) = if i == 0 { (Font::Bold, TEXT) } else { (Font::Normal, MUTED) };
+            self.c.text(l, rc(self.px(16), a.h + self.px(10) + line * i as i32, self.c.w - self.px(32), line), font, color, 1);
+        }
     }
 
     fn paint(&mut self) {
@@ -2620,6 +2789,9 @@ impl App {
             self.base = base;
             self.paint_sel();
             self.paint_map();
+            if self.on_music() && self.area().h < self.floor() - self.bar_h() {
+                self.paint_song();
+            }
         }
         if self.filters {
             self.paint_filters();
@@ -2632,8 +2804,8 @@ impl App {
         }
         self.c.fill(rc(0, self.floor() - self.bar_h(), self.c.w, self.bar_h()), 0x101113, 1.);
         let (strip, tools) = (self.strip_panel(), self.tools_layout().0);
-        for (bar, r) in [(RIBBON, rc(0, strip.y - 2, self.c.w, strip.h + 4)), (TOOLBAR, rc(0, tools.y - self.px(36), self.c.w, self.px(90)))] {
-            let seen = if self.pinned(bar) { 1. } else if self.floats(bar) { self.fade } else { 0. };
+        for (bar, r) in [(RIBBON, rc(0, strip.y - 2, self.c.w, strip.h + 4)), (TOOLBAR, rc(0, tools.y - self.px(100), self.c.w, self.px(154)))] {
+            let seen = if self.stays(bar) { 1. } else if self.floats(bar) { self.fade } else { 0. };
             if seen == 0. {
                 continue;
             }
@@ -2649,6 +2821,9 @@ impl App {
                 let a = 256 - (seen * 256.) as u32;
                 self.c.rows(r).iter_mut().zip(u).for_each(|(p, u)| *p = mix(*p, u, a));
             }
+        }
+        if self.loud_fade > 0. {
+            self.paint_loud();
         }
         if self.doc.is_none() && screen.is_none() {
             self.paint_empty();
@@ -2691,7 +2866,7 @@ impl App {
                 }
             }
             let y = top + icon / 2 + self.px(16);
-            self.c.text("Drop a picture, video or folder here, or click to open", rc(0, y, a.w, line), Font::Bold, TEXT, 1);
+            self.c.text("Drop a picture, video, song or folder here, or click to open", rc(0, y, a.w, line), Font::Bold, TEXT, 1);
             self.c.text("Ctrl+V pastes, F1 shows every shortcut", rc(0, y + line, a.w, line), Font::Normal, MUTED, 1);
         }
     }
@@ -2860,7 +3035,7 @@ impl App {
                 Some(None) => self.c.fill(r, 0x24262B, 1.),
                 None => self.c.fill(r, 0x1C1E22, 1.),
             }
-            if shell::is_video(&self.files[i].path) {
+            if shell::plays(&self.files[i].path) {
                 let (m, k) = (r.mid(), self.px(28));
                 self.c.round(rc(m.0 - k / 2, m.1 - k / 2, k, k), k as f32, 0, 0.55, 0.);
                 self.c.play_mark(m, self.px(11), TEXT);
@@ -2885,8 +3060,8 @@ impl App {
         if self.video().is_none() {
             lines.push(format!("{} × {}   {:.1} MP   {:.0}%", d.cur.w, d.cur.h, mp, self.zoom * 100.));
         } else if let Some(v) = self.player.as_ref().filter(|v| v.ready()) {
-            let (w, h) = v.size().0;
-            lines.push(format!("{w} × {h}   {}", clock(v.length())));
+            let ((w, h), len) = (v.size().0, clock(v.length()));
+            lines.push(if v.music() { len } else { format!("{w} × {h}   {len}") });
         }
         if d.bytes > 0 {
             let kind = d.path.as_deref().and_then(|p| shell::kind(&ext_of(p))).map_or(String::new(), |k| format!("{}   ", k.tag));
@@ -3065,6 +3240,7 @@ impl App {
             }
             WM_MOUSELEAVE => {
                 self.tracking = false;
+                self.show_loud(false);
                 if !self.choosing() {
                     self.reveal(false);
                 }
@@ -3096,9 +3272,12 @@ impl App {
             }
             WM_ENTERSIZEMOVE => self.held(true),
             WM_EXITSIZEMOVE => self.held(false),
+            WM_MOVE => self.match_screen(false),
+            WM_DISPLAYCHANGE => self.match_screen(true),
             WM_TIMER => match w.0 {
                 T_FRAME => self.next_frame(),
                 T_VIDEO => self.dirty |= self.tick(),
+                T_SONG if self.music() => self.dirty |= self.up(TOOLBAR) && !self.paused(),
                 id => {
                     let _ = unsafe { KillTimer(Some(self.hwnd), id) };
                     if id == T_TOAST {
@@ -3111,8 +3290,11 @@ impl App {
                         }
                     } else if self.drag == Drag::None {
                         // The mouse rests: a running video gets the whole window, full screen loses the pointer too.
-                        if self.tools && self.menu.is_none() && self.over == Hit::Picture && self.player.as_ref().is_some_and(|v| !v.paused()) {
-                            self.raise(false);
+                        if self.menu.is_none() && self.over == Hit::Picture && self.player.as_ref().is_some_and(|v| !v.paused()) {
+                            self.show_loud(false);
+                            if self.tools {
+                                self.raise(false);
+                            }
                         }
                         if self.full.is_some() {
                             self.hide_cursor = true;
@@ -3404,6 +3586,7 @@ fn perform(h: HWND, t: Todo) {
             let _ = unsafe { SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE) };
         }
         Todo::Quit => {
+            trace("closing");
             remember(h);
             let _ = unsafe { ShowWindow(h, SW_HIDE) };
             with_app(|a| a.stop());
@@ -3475,6 +3658,12 @@ fn remember(h: HWND) {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
         let _ = std::fs::write(f, s);
     }
+}
+
+/// Saves are joined and settings written. A normal exit can wait seconds for a codec that is still loading.
+fn gone() {
+    trace("gone");
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
 
 fn main() {
@@ -3575,6 +3764,8 @@ fn main() {
             base: vec![],
             geo: Geo::default(),
             painted: None,
+            monitor: HMONITOR::default(),
+            screen_colours: None,
             chips: None,
             icons: vec![],
             map: None,
@@ -3585,11 +3776,14 @@ fn main() {
             play_id: 0,
             volume: set.volume,
             mute: false,
-            speed: 3,
+            speed: 1.,
+            loud: false,
+            loud_fade: 0.,
             repeat: false,
             todo: vec![],
             dirty: false,
         };
+        app.match_screen(true);
         trace("window");
         if let Some(f) = &file {
             // A normal photo is ready within this wait, so the very first frame already shows it.
@@ -3610,7 +3804,7 @@ fn main() {
                 // Something is gliding: one frame per screen refresh, and only until it settles.
                 while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
                     if m.message == WM_QUIT {
-                        return;
+                        gone();
                     }
                     DispatchMessageW(&m);
                 }
@@ -3621,8 +3815,7 @@ fn main() {
                 let _ = DwmFlush();
             } else {
                 if !GetMessageW(&mut m, None, 0, 0).as_bool() {
-                    // Saves are joined and settings written. A normal exit can wait seconds for a codec that is still loading.
-                    let _ = TerminateProcess(GetCurrentProcess(), 0);
+                    gone();
                 }
                 DispatchMessageW(&m);
             }
@@ -3713,7 +3906,7 @@ mod tests {
         let src = Arc::new(Img::new(40, 30, px));
         let mut d = Doc {
             path: None, src: src.clone(), cur: src.clone(), exif: None, bytes: 0, modified: None,
-            hist: History::default(), stats: None, stamp: 0, frames: vec![], frame: 0,
+            hist: History::default(), stats: None, stamp: 0, frames: vec![], frame: 0, song: vec![],
         };
         let a = Edit { ops: vec![Op::Crop(R { x: 5, y: 5, w: 20, h: 10 })], ..Default::default() };
         let b = Edit { ops: vec![a.ops[0], Op::Turn(6)], ..Default::default() };
